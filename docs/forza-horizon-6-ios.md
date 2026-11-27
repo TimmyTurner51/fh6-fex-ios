@@ -3387,3 +3387,8 @@ Remaining work after this: the heavy-view GPU budget (12.5 ms at 75 % busy in
 the heaviest scenes — headroom but not much), the 49-53 fps hitch windows, and
 the still-open `ml1317` attribution bisect before anything runtime-side goes
 upstream.
+
+Evidence: live-world at the 60 fps cap (car on the highway, full HUD) —
+![ml1328 live world](evidence/ml1328-60fps-world.jpg); the run ended in the
+world's pause menu over the rendered scene —
+![ml1328 pause](evidence/ml1328-pause-menu.jpg).
