@@ -3447,3 +3447,72 @@ measured window (59.2 fps) with the run completing normally.
 Packaged as `dist/FH6-iOS-1.8-builtin.wcp` (a `Wine-Builtin` component:
 `ntdll.dll` installed ahead of the app bundle on `WINEDLLPATH`, no bundle or
 signature change; disabling the component restores the bundle's copy).
+
+### 9.30 The 0-fps stall: a doubled SMC CRC subtract made the "bytes unchanged" match unreachable (fixed)
+
+The intermittent "FPS collapses to 0 / the game hangs" symptom was not the GPU, the
+Metal path, or memory pressure. Instrumenting FEX's `FindBlock` (miss-RIP + a
+`ValidateCRC` counter) produced this on a run that presented nothing for minutes:
+
+```
+[l1-miss] ml1124 1152385024 L1 misses total, 7968775/s over the last 2^20;
+          top miss_rip[0]=0x71e0b9551c x1 miss_rip[1]=0x71e0b9553 x1 crc=1152383876
+```
+
+`crc=1,152,383,876` of `1,152,385,024` misses -- **99.9999%** -- arrived with
+`ValidateCRC` set, which is the one path in `FindBlock` that skips **both** L1 and
+L2 and runs a CRC32 over the guest bytes. Two adjacent RIPs held essentially all
+of it at 7.6-8.0M misses/s: one core pinned at 3.2 GHz, GPU idle, 13K real
+compiles in the whole session, and no SMC log activity at all.
+
+`ValidateCRC` is set only for the RIP that was just invalidated
+(`LastSMCInvalidateRIP == GuestRIP`) and cleared after one use, so the invalidation
+was firing on every *entry* to those blocks. The cause is in
+`ThreadRemoveCodeEntry`'s generated comparison, which ended with two `sub`s:
+
+```cpp
+if (ThreadState->PoolPatchableCRC) { ...; sub(Dst, TMP1, TMP2); }
+else                              {      sub(Dst, TMP1, CRC32Reg); }
+sub(Dst, TMP1, CRC32Reg);   /* duplicate, from a hunk that landed twice */
+```
+
+The second is unconditional, so the compare becomes `(crc - patchable) - crc`, or
+`crc - 2*crc` on the plain path. `Dst` is essentially never zero, the MATCH branch
+that proves the bytes are unchanged is never taken, and every entry re-validates a
+block that has not changed.
+
+| | before | after |
+| --- | --- | --- |
+| L1 misses/s | 7.6M-9.2M | 47K-91K |
+| `crc=` share of misses | 99.9999% | **0** |
+| link | ticking while the title presented nothing | 60.0 Hz, mean 16.7 ms, longest gap 16.7 ms |
+| presents | none | advancing (+79 ... +143 ... +291) |
+
+100-200x fewer L1 misses, and the difference between 0 fps and 60 fps on the same
+title/menu state. Reproduced twice before the fix.
+
+**Why this matters for `FEX_SMCCHECKS=full`:** full code checks were previously
+judged unaffordable on this port (§9.4/§9.19 measured the port without the per-block
+invalidation that makes them cheap). With this fix, `full` is affordable *and*
+correct: the guard now does what it was written to do -- validate a block once when
+its bytes really changed instead of on every dispatch.
+
+**Shipped as** `dist/ml1341-smccrc-fex.wcp` (type `FEXCore`; its profile installs
+`lib/wine/aarch64-windows/libarm64ecfex.dll` to `${sysarm64ec}/xtajit64.dll`). Push it
+into Madeira's `Documents/Import` (the **app's** Import folder inside LiveContainer,
+not LiveContainer's own) and it is installed on the next launch; a second launch is
+the one that runs it.
+
+**Regression tripwire.** Keep two lines in the log:
+
+* `[l1-miss] ... <rate>/s ... crc=N` -- `crc` must stay **0** and the rate in the
+  tens of thousands/s. Millions/s with `crc` climbing means the guard is broken again.
+* `[promote] link ran ... = <hz> Hz ... longest gap <ms>` -- `game presents +N` must
+  advance; a link ticking at 60 Hz with presents stuck at 0 is the old stall.
+
+**How the duplicate got there:** `build/fex-patches/apply.sh` treated
+`git apply --reverse --check` passing as proof a patch was applied, which is false
+for a pure-insertion hunk -- after one application the forward check still succeeds,
+so it stacks. The FEX tree was found with hunks applied 3-5x and would not compile.
+The patch tooling now records `basename:sha256` per applied patch and refuses a patch
+whose bytes changed after it was applied (willfaust/Madeira#637).
