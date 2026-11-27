@@ -38,7 +38,7 @@ The four patches in `fh6-wine-fex/fex/` target FEX 2610 as a Windows ARM64EC mod
 | Block-level SMC CRC (FEX_SMC_BLOCK) | A performance idea that could be ported to 2607. Madeira currently validates per instruction under FEX_SMCCHECKS=full. |
 | JIT stability / live code buffers | Tied to FEX 2610's shared code-buffer manager. The iOS port is `fex/0001`: chained growth, stub pools, batched SMC erases, and CRC/epoch-tagged block entries. |
 
-The 1.2 Android patches are kept for reference in `fh6-wine-fex`; do not import them here unchanged. `fex/0001` is this repository's own body of work on top of the 2607 pin — the module in `bin/` is built from it.
+The 1.2 Android patches are kept for reference in `fh6-wine-fex`; do not import them here unchanged. `fex/0001` is this repository's own body of work on top of the 2607 pin — the module in `bin/` is built from it by [Madeira's windows-runtime workflow](https://github.com/TimmyTurner51/Madeira/actions/runs/45939516455) (run 45939516455 against FEX `63fe537b`, packaged as `dist/FH6-iOS-1.6-fex.wcp`).
 
 ## Environment
 
