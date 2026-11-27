@@ -3392,3 +3392,58 @@ Evidence: live-world at the 60 fps cap (car on the highway, full HUD) —
 ![ml1328 live world](evidence/ml1328-60fps-world.jpg); the run ended in the
 world's pause menu over the rendered scene —
 ![ml1328 pause](evidence/ml1328-pause-menu.jpg).
+
+### 9.29 `ml1329` — x64 inline fastpaths: the thunk wall and the sync wake storm (2026-11-27)
+
+ARM64EC x64 code calling a builtin pays a thunk round trip (~100 cycles of
+glue per call) on every Fast Forward Sequence stub in `.hexpthk`. Under load
+that was not noise: telemetry counted **0.5-3.5 M x64→EC transitions/s** with
+contended critical-section waits at **184-592 ms/s** of wall, and the
+streaming hitches carried bursts of `RtlReleaseSRWLockShared`/`Exclusive`
+transitions (315 K + 125 K/s).
+
+`ntdll` now writes small x64 stubs into code space and re-points each FFS
+jump to `jmp [rip]` → the stub, which executes the uncontended case entirely
+inside the x64 JIT and tail-jumps to the EC function only when the fast case
+does not apply (`cs_x64_fastpath.c`, gated by `MADEIRA_CS_X64`,
+`MADEIRA_TLS_X64`, `MADEIRA_SRW_X64`, `MADEIRA_MEM_X64`, all default on;
+late-loaded builtins such as `ucrtbase` are patched from `LdrLoadDll`):
+
+- `RtlEnter/Leave/TryEnterCriticalSection` (+ the unwait) and `TlsGetValue`;
+- `RtlInitialize/AcquireSRWLockExclusive/Shared`;
+- `RtlReleaseSRWLockExclusive/Shared` — with a protocol change (below);
+- `ucrtbase!memcpy/memset` under 4 KiB via `rep movsb/stosb` (≥ 4 KiB keeps
+  the native vectorised copy — for a4 KiB the round trip costs more than the
+  copy).
+
+The releases needed a real protocol change (`wine@9010a820`): both wakes were
+load-bearing because a parked *shared* waiter leaves no trace in the lock
+word, so every release had to wake "just in case" — a native wake per call,
+~440 K/s in the load bursts. The SRW word now carries a shared-waiter marker
+(bit 15 of the exclusive-waiter field): `RtlAcquireSRWLockShared` sets it
+before parking, and the release that performs the wake-all drops it
+atomically. Invariant: *marker set ⇔ shared waiters may be parked*, and
+exclusive waiters already publish themselves (+2) before parking — so both
+releases skip their wake entirely when nobody is parked, and the x64 release
+stubs retire the uncontended release with **zero** transitions.
+
+Measured on-device (iPhone 17 Pro, live world, `ml1108` windows + `xp-api`
+transition counters):
+
+| stage | x64→EC steady-state | other |
+| --- | --- | --- |
+| baseline | 0.5-3.5 M/s | CS contended wait 184-592 ms/s; memcpy 55 K/s |
+| + cs/tls/srw-acquire/mem stubs (`wine@4fa7a619`) | 0.15-1.0 M/s | CS wait **7-19 ms/s**; memcpy **4.7 K/s** |
+| + release protocol + release stubs (`wine@9010a820`) | **2-3 K/s flat** | RelS/RelX bursts gone; boot/streaming is a one-time 395 K-6.4 M/s load cost |
+
+Safety evidence for the protocol change (the deadlock-sensitive part): zero
+lock-ownership errors across the run; the `ml440` parked-waiter census is
+identical to the pre-change baseline (15 parked / 14 over-60 s vs 15-17 / 7-14
+before — those are pre-existing idle workers on infinite event waits, and the
+count does not grow); the FEX `Invalid instruction in entry block` boot noise
+is byte-identical at 44 occurrences; gameplay hit the 60 fps cap in the
+measured window (59.2 fps) with the run completing normally.
+
+Packaged as `dist/FH6-iOS-1.8-builtin.wcp` (a `Wine-Builtin` component:
+`ntdll.dll` installed ahead of the app bundle on `WINEDLLPATH`, no bundle or
+signature change; disabling the component restores the bundle's copy).

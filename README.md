@@ -8,7 +8,7 @@ This is the iOS counterpart of [TimmyTurner51/fh6-wine-fex](https://github.com/T
 ## Install (Madeira)
 
 1. Install Madeira (the `ios` branch build with `.wcp` component support) from [TimmyTurner51/Madeira](https://github.com/TimmyTurner51/Madeira).
-2. Put `dist/<version>-fex.wcp` somewhere the Madeira app can reach, for example its Documents folder through the Files app, or AirDrop it and choose Madeira.
+2. Put `dist/<version>-fex.wcp` somewhere the Madeira app can reach, for example its Documents folder through the Files app, or AirDrop it and choose Madeira. `dist/FH6-iOS-1.8-builtin.wcp` is a second, independent component (a `Wine-Builtin`: an `ntdll.dll` with the x64 inline fastpaths, installed ahead of the app bundle on the loader's DLL path) — import it the same way and leave it enabled; disabling it restores the bundle's copy.
 3. In Madeira: **Settings › Runtimes › Windows components (.wcp)**. Import the `.wcp` (or use **Import DLL or folder** and pick `bin/libarm64ecfex.dll`, then **FEX module**).
 4. Leave it **Enabled** while playing Forza Horizon 6. It applies at the start of the next Windows session.
 5. Launch the game and collect **Documents/madeira-log.txt** from Madeira's folder if it fails. The line starting with `[wcp]` says whether the links and environment were applied.
@@ -23,6 +23,7 @@ Verified on-device this session (campaign doc §9.26–§9.28, iPhone 17 Pro):
 
 - **Frame rate**: **53–60 FPS sustained in-world, at the game's `fps_cap=60`** (59.6–60.2 fps steady-state windows, GPU 2.4–12.5 ms per frame; the heaviest views reach 75 % GPU busy). One config line did it: `env.FEX_DYNAMICL1CACHE = 1` (the dynamic FEX dispatch L1, made safe by the LookupCache recommit fix already in the runtime pin). See §9.28 for the before/after A/B (15.1–22.6 fps → 53–60.2). The 122 ms/frame D3D12 worker CPU cost is also gone (the replay is 2–7 ms with same-state draw argument-table re-use). The full recommended config is [`docs/fh6-madeira.cfg`](docs/fh6-madeira.cfg) (requires the runtime pin below — the LookupCache recommit fix).
 - **Settings menu**: no access violation (the `fh6.exe+0x3600130` crash cleared with the runtime line below).
+- **X64 inline fastpaths** (`dist/FH6-iOS-1.8-builtin.wcp`, campaign doc §9.29): critical sections, TLS, SRW acquires **and releases**, and small `memcpy`/`memset` now retire inside the x64 JIT instead of paying the ARM64EC thunk per call. Steady-state x64→EC transitions fall from 0.5–3.5 M/s (with 300 K+/s SRW-release bursts in every streaming load) to **2–3 K/s flat**; contended CS wait collapses 184–592 ms/s → 7–19 ms/s. The SRW releases needed a lock-word protocol change (shared-waiter marker, `wine@9010a820`) so a release can skip its native wake when nobody is parked — verified against deadlocks on-device (zero lock errors, waiter census unchanged from baseline).
 - **Online**: Xbox Live / Horizon Life verified end-to-end — XSTS auth, user presence, achievements and `gameservices.fh6.forzamotorsport.net` traffic, PlayFab polling.
 - **The 0.2 FPS world regression** (GPU 4–5.4 s per frame) is root-caused and fixed; it lived in the runtime line (`TimmyTurner51/wine` `fh6-ios` = the ml1317 import-thunk hotpatch reverted plus the in-tree pool/loop-guard/canary work, `wine@201f3eff`, `FEX@63fe537b`), not in the swap config. See §9.27 for the A/B that separates the two.
 
