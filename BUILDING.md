@@ -2,8 +2,8 @@
 
 The shipped `bin/libarm64ecfex.dll` is Madeira's iOS FEX module, built from
 [`willfaust/FEX`](https://github.com/willfaust/FEX), branch `ios-port-2607`, at
-the commit pinned by Madeira's `FEX` submodule, with
-`build/fex-arm64ec/build.sh`'s flags:
+the commit pinned by Madeira's `FEX` submodule (`f199ce479`) with
+`fex/0001` applied, using `build/fex-arm64ec/build.sh`'s flags:
 
 ```
 MINGW_TRIPLE=arm64ec-w64-mingw32
@@ -26,28 +26,29 @@ ENABLE_OFFLINE_RUNTIME=ON
 ```sh
 git clone --recurse-submodules https://github.com/TimmyTurner51/Madeira.git
 cd Madeira
-git checkout wcp-components
+git checkout ios
 ./tools/build/setup-llvm-mingw.sh
 ./build/fex-arm64ec/build.sh
 cp app/Madeira/arm64ec-windows/xtajit64.dll ../fh6-fex-ios/bin/libarm64ecfex.dll
 ```
 
 The build script applies Madeira's `build/fex-patches` series to the FEX
-working tree before configuring. A patch in `fh6-fex-ios/fex/` belongs to this
-repository only when it is rebased on that pin and does not duplicate a Madeira
-patch; apply it after Madeira's series:
+working tree before configuring. `fex/0001` is the fh6-fex iOS body on top of
+the pin (already applied on the `fh6-ports` branch of the fork); from a plain
+checkout, apply it after Madeira's series:
 
 ```sh
 bash build/fex-patches/apply.sh
-git -C FEX apply /path/to/fh6-fex-ios/fex/0001-....patch
+git -C FEX apply /path/to/fh6-fex-ios/fex/0001-fh6-live-code-buffers-stub-pools-smc-trampolines.patch
 ./build/fex-arm64ec/build.sh
 ```
 
 ## Package
 
 ```sh
-./tools/make-wcp.sh                 # dist/FH6-iOS-1.0-fex.wcp
-./tools/make-wcp.sh FH6-iOS-1.1     # another version name
+./tools/make-wcp.sh                 # dist/FH6-iOS-1.5-fex.wcp
+./tools/make-wcp.sh FH6-iOS-1.6     # another version name
+MADEIRA_FEX_SMCCHECKS=full ./tools/make-wcp.sh   # opt-in FEX_SMCCHECKS=full
 ```
 
 Edit the `environment` object in `tools/make-wcp.sh` to change the variables.
