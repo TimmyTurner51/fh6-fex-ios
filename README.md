@@ -19,9 +19,9 @@ The package sets the FEX and Wine variables the game needs for every game while 
 
 Tested on iPhone 17 Pro (iOS 27) with Forza Horizon 6 installed through Steam. The game launches, world load completes, and live 3D driving is verified — full motion, 3D shading, working car physics at `fps_cap=60`, with the garage and menus rendering. The run logs and per-block trace (`madeira.log`, `fh6-x86leaves.txt`) are the basis for everything below.
 
-Verified on-device this session (campaign doc §9.26–§9.27, iPhone 17 Pro):
+Verified on-device this session (campaign doc §9.26–§9.28, iPhone 17 Pro):
 
-- **Frame rate**: free roam presents 22–47 per 10 s (15–33 FPS sustained), frame time 29.4 ms, GPU 7.2 ms per frame (24 %). The 122 ms/frame D3D12 worker CPU cost is gone: the replay is 2–7 ms with the same-state draw re-using argument tables (~0.01 ms). The remaining budget at 30 FPS is the game's own guest/FEX CPU (~22 ms) — the next wall.
+- **Frame rate**: **53–60 FPS sustained in-world, at the game's `fps_cap=60`** (59.6–60.2 fps steady-state windows, GPU 2.4–12.5 ms per frame; the heaviest views reach 75 % GPU busy). One config line did it: `env.FEX_DYNAMICL1CACHE = 1` (the dynamic FEX dispatch L1, made safe by the LookupCache recommit fix already in the runtime pin). See §9.28 for the before/after A/B (15.1–22.6 fps → 53–60.2). The 122 ms/frame D3D12 worker CPU cost is also gone (the replay is 2–7 ms with same-state draw argument-table re-use). The full recommended config is [`docs/fh6-madeira.cfg`](docs/fh6-madeira.cfg) (requires the runtime pin below — the LookupCache recommit fix).
 - **Settings menu**: no access violation (the `fh6.exe+0x3600130` crash cleared with the runtime line below).
 - **Online**: Xbox Live / Horizon Life verified end-to-end — XSTS auth, user presence, achievements and `gameservices.fh6.forzamotorsport.net` traffic, PlayFab polling.
 - **The 0.2 FPS world regression** (GPU 4–5.4 s per frame) is root-caused and fixed; it lived in the runtime line (`TimmyTurner51/wine` `fh6-ios` = the ml1317 import-thunk hotpatch reverted plus the in-tree pool/loop-guard/canary work, `wine@201f3eff`, `FEX@63fe537b`), not in the swap config. See §9.27 for the A/B that separates the two.
@@ -29,7 +29,7 @@ Verified on-device this session (campaign doc §9.26–§9.27, iPhone 17 Pro):
 Known gaps:
 
 - **Attribution inside the fix**: the settings AV and the GPU runaway clear together with the six changed runtime files; which file carries the fix needs one bisect build before anything is proposed upstream.
-- **Guest CPU at frame rate**: ~22 ms of game/FEX work per frame at 30 FPS is now the wall; the thread sampler (`replay-split = 1`) is armed to break it down.
+- **Hitches and heavy views**: steady state is 59.6–60.2 fps, but the heaviest views sit at 75 % GPU busy (12.5 ms) and transition windows dip to 49–53 fps. The dynamic L1 ate the guest-CPU wall (~22 ms → the 60 fps cap); what's left is GPU budget in dense scenes.
 - **Thermal**: sustained runs reach `Hot` and the device throttles; fine for play sessions, noisy for benchmarks.
 - **Perf overlay**: now reads live values (FPS / MS / GPU MS / 1 % lows / SWAP); the frame graph field is available in the overlay settings.
 

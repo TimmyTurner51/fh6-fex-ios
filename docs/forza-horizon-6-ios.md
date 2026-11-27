@@ -3348,3 +3348,42 @@ session-menu swipe; no Wine/FEX/dxmt pin changes, 291/291 host checks), and
 `tools/local/dev-run-madeira.sh`'s app-list scan fixed (it swiped past the
 Madeira row in one direction and never saw it again; it now anchors on the
 install UUID and reverses the scroll on later attempts).
+
+### 9.28 `ml1328` — the dynamic L1 dispatch cache: 15-33 fps to the game's 60 fps cap (2026-11-27)
+
+The §9.27 wall was ~22 ms of guest/FEX CPU per frame. Mining the `ml876`
+thread sampler's bursts (956 samples across the confirm runs) put the split at
+guest-exec 1454 %-samples vs a large host-side bucket: the wineserver RPC path
+(`read_reply_data`/`read_request`, up to 72 % on single threads) and the
+game's spin-yield loops (`cthread_yield` -> `swtch_pri` with the game's
+`+0xa8e3e60` on the stack). The guest execution itself was the story though:
+every hot stack ran through the FEX dispatch L1 — and the config had
+`env.FEX_DYNAMICL1CACHE = 0`, the dynamic dispatch cache **off**.
+
+The runtime already carries the LookupCache recommit fix (FEX
+`824e96797`-line, in `wine@201f3eff`/`FEX@63fe537b`) whose entire purpose is
+making dynamic L1 growth safe (it recomits the whole grown range after a
+shrink). Flipping the knob (`env.FEX_DYNAMICL1CACHE = 1`) on-device, one
+config line, no rebuild:
+
+| window (ml1108, 5 s) | before (9.27) | after (9.28) |
+| --- | --- | --- |
+| in-world fps | 15.1-22.6 | **53.0-60.2** (the game's 60 fps cap) |
+| gpu per frame | 7.2-7.7 ms | 2.4-12.5 ms (heavy scenes 75 % busy) |
+| cpu_blocked_in_retire | 0 % | 0 % |
+| steady state | 15-22 fps | **59.6-60.2 fps** for whole 5 s windows |
+
+Live-world verified (car driving the highway, full HUD, resume from pause and
+re-measure), 4,800+ presents stable, no FHE crash, thermal heat soaked from
+the earlier runs and still at cap. The fps timeline: loading 25-31 -> 39.9 ->
+59.8 -> 60.0 sustained with occasional 49-53 fps dips in the heaviest views.
+
+This validates the whole `LookupCache` fix line: the dispatch L1 growth was
+the guest-CPU wall all along. `env.FEX_DYNAMICL1CACHE = 1` is now the default
+in `dist/fh6-madeira.cfg` on `fh6-fex-ios`, with the runtime pin requirement
+(the recommit fix) documented in the file.
+
+Remaining work after this: the heavy-view GPU budget (12.5 ms at 75 % busy in
+the heaviest scenes — headroom but not much), the 49-53 fps hitch windows, and
+the still-open `ml1317` attribution bisect before anything runtime-side goes
+upstream.
