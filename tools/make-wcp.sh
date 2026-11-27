@@ -21,6 +21,11 @@
 # pair the reference found to gate the game's own "GPU unsupported" dialog,
 # they are inert when vkd3d is not the renderer, and a Vulkan-route run
 # (MADEIRA_MOLTENVK=1) needs them.
+# `FEX_DYNAMICL1CACHE = 1` (was 0): the dynamic FEX dispatch L1. Safe to grow
+# only with the LookupCache recommit fix in the runtime (wine@201f3eff /
+# FEX@63fe537b line, in every module built since). Measured on device
+# 2026-11-27 (campaign doc 9.28): FH6 in-world 15.1-22.6 fps -> 53.0-60.2 fps,
+# at the game's fps_cap=60. On a runtime without the recommit fix leave it 0.
 set -euo pipefail
 
 VERSION="${1:-FH6-iOS-1.5}"
@@ -67,7 +72,7 @@ cat > "$WORK/profile.json" <<EOF
     "FEX_HALFBARRIERTSOENABLED": "1",
     "FEX_VECTORTSOENABLED": "0",
     "FEX_MEMCPYSETTSOENABLED": "0",
-    "FEX_DYNAMICL1CACHE": "0",
+    "FEX_DYNAMICL1CACHE": "1",
     "FEX_PROFILESTATS": "0",
     "FEX_SILENTLOG": "1",
     "FEX_HIDEHYPERVISORBIT": "1",
