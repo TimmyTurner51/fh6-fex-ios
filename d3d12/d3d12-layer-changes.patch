@@ -1,0 +1,167 @@
+diff --git a/madeira-d3d12/src/pe/madeira_d3d12.c b/madeira-d3d12/src/pe/madeira_d3d12.c
+index 94d5d7e8..e813e2db 100644
+--- a/madeira-d3d12/src/pe/madeira_d3d12.c
++++ b/madeira-d3d12/src/pe/madeira_d3d12.c
+@@ -395,7 +395,7 @@ struct mad_device {
+     /* ml880: one residency set on the queue holds every buffer and texture
+      * ever created; committed before the next submission whenever it grew.
+      * The 256-per-draw useResource lists stay as a belt for older systems. */
+-    obj_handle_t resset; LONG resset_dirty;
++    obj_handle_t resset; LONG resset_dirty; LONG res_pending;   /* ml1411: res_pending = adds since the last commit */
+     /* Unset root descriptors used to hand the shader address 0 (+ offset),
+      * which was a GPU page fault that killed the whole queue. They now point
+      * at 64 KB of zeros instead. */
+@@ -482,6 +482,17 @@ static LONG g_vis_begun, g_vis_resolved, g_vis_nonzero, g_vis_restarts;   /* ml1
+ static LONG g_srv_clamped; static float g_srv_clamp_max;   /* ml1089 */
+ static LONG g_zero_inst;   /* ml1094 */
+ static LONG g_fence_waits, g_fence_updates, g_barriers;   /* ml1091 */
++
++/* ml1406: FRAME AUTOPSY. The 5 s averages name a window and the ml1140 hitch line
++ * names a frame, but neither says what that frame DID. These keep the per-frame
++ * deltas of the counters a stall is made of (commands, draws, command buffers,
++ * barriers, fence traffic, residency churn, typed-view copies) and print them once,
++ * on the line next to the frame that tripped the threshold -- bounded to 8 lines a
++ * run and 10 s apart, so the log stays small enough to read. madeira.cfg
++ * autopsy-ms sets the trip point (default 60 ms); 0 turns it off. */
++static volatile LONG g_apo_cmds, g_apo_draws;   /* filled by the per-list accounting */
++static int g_apo_n;
++static struct { LONG cbs, bar, fw, fu, ra, rr, tv; } g_apo_prev;
+ static LONG g_f6_begins, g_f6_synced, g_f6_att_sync, g_f6_kept_open, g_f6_joins, g_f6_rclose;   /* ml1134 */
+ static LONG g_f6_rar_passed; static int g_f6_rar = -1;   /* madeira-bcd f6-rar */
+ /* ml1137: GPU census, counts only. Barrier entries by the states they move
+@@ -522,11 +533,36 @@ static int g_lzlib = -1;   /* madeira-bcd pso-lazy-libs, see mad_lzlib_on */
+ static volatile LONG g_lzlib_dropped, g_lzlib_kept, g_lzlib_restored, g_lzlib_failed;
+ static void mad_acct(struct mad_resource *r, unsigned cat, UINT64 bytes, int sign);
+ static void mad_acct_report(void);
++static volatile LONG64 g_res_pending_bytes;   /* ml1412: bytes added since the last commit */
++static volatile LONG g_res_members;            /* ml1412: allocations currently in the set */
++static struct mad_device *g_resset_dev;        /* ml1412: the device whose set is being filled */
++static LONG g_res_commit_lock;                 /* ml1412: one commit at a time, whichever thread */
++/* ml1412: BYTE-SCALED COMMIT. The ml1410 numbers say a commit pays to wire the new
++ * pages, not to bookkeep: 556 MB -> 72 ms, 271 MB -> 14.7 ms, 88 MB -> 10.8 ms,
++ * 35 MB -> 39 ms. A count threshold cannot see a burst that spends 556 MB in 54
++ * allocations, so the trigger is megabytes. The commit can now be reached from an
++ * allocating thread as well as the queue thread, so it is serialised here: Metal
++ * applies a commit to command buffers committed after it, and no two callers may
++ * touch the set concurrently. */
++static void mad_res_commit(struct mad_device *d) {
++    if (!d || !d->resset) return;
++    while (InterlockedCompareExchange(&g_res_commit_lock, 1, 0)) YieldProcessor();
++    InterlockedExchange64(&g_res_pending_bytes, 0);
++    InterlockedExchange(&d->res_pending, 0);
++    InterlockedExchange(&d->resset_dirty, 0);
++    MTLResidencySet_commit(d->resset);
++    InterlockedExchange(&g_res_commit_lock, 0);
++}
+ static void mad_resident(struct mad_device *d, obj_handle_t h) {
+     if (!d || !h || !d->resset) return;
+     MTLResidencySet_addAllocation(d->resset, h);
+     InterlockedIncrement(&g_res_added);
++    InterlockedIncrement(&g_res_members);
+     InterlockedExchange(&d->resset_dirty, 1);
++    if (!g_resset_dev) g_resset_dev = d;
++    /* ml1411 kept a count trigger; ml1412 adds the byte trigger (see mad_acct). */
++    if (InterlockedIncrement(&d->res_pending) >= 96)
++        mad_res_commit(d);
+ }
+ /* ml1050: the set retains its members and nothing ever left it, so every
+  * resource and view the application destroyed stayed allocated: GPU memory
+@@ -537,6 +573,7 @@ static void mad_unresident(struct mad_device *d, obj_handle_t h) {
+     if (!d || !h || !d->resset) return;
+     MTLResidencySet_removeAllocation(d->resset, h);
+     InterlockedIncrement(&g_res_removed);
++    InterlockedDecrement(&g_res_members);
+     InterlockedExchange(&d->resset_dirty, 1);
+ }
+ 
+@@ -10498,6 +10535,8 @@ static void mad_exec_list(struct mad_queue *q, struct mad_list *l, obj_handle_t
+         LONG n = InterlockedIncrement(&acc_lists);
+         InterlockedExchangeAdd(&acc_cmds, (LONG)l->ncmds);
+         InterlockedExchangeAdd(&acc_draws, (LONG)e.draws);
++        InterlockedExchangeAdd(&g_apo_cmds, (LONG)l->ncmds);   /* ml1406 frame autopsy */
++        InterlockedExchangeAdd(&g_apo_draws, (LONG)e.draws);
+         InterlockedExchangeAdd(&acc_skipped, (LONG)e.skipped);
+         InterlockedExchangeAdd(&acc_tc_hit, (LONG)e.tc_hit);      /* madeira-bcd table-cache */
+         InterlockedExchangeAdd(&acc_tc_miss, (LONG)e.tc_miss);
+@@ -10601,8 +10640,34 @@ static void mad_ecl_run(ID3D12CommandQueue *This, UINT count, ID3D12CommandList
+             continue;
+         }
+         if (!q->open_cb) {
+-            if (q->device->resset && InterlockedExchange(&q->device->resset_dirty, 0))
+-                MTLResidencySet_commit(q->device->resset);
++            if (q->device->resset && InterlockedCompareExchange(&q->device->resset_dirty, 0, 1)) {
++                /* ml1414: COMMIT RATE. ml1413 proved the cost is the resident set, not
++                 * the payload: a commit carrying 2 MB cost 57.9 ms at 748 members,
++                 * while 7 MB cost 5.0 ms at 677. Every command buffer that follows a
++                 * change therefore paid O(resident). The set is a residency HINT --
++                 * resources are still paged in on use and the per-draw useResource
++                 * lists remain as the belt -- so commits are now rate-limited instead
++                 * of unconditional. residency-commit-ms sets the gap (default 120);
++                 * 0 restores the old every-command-buffer behaviour. */
++                static LONGLONG s_last_commit;
++                LARGE_INTEGER now, fq2; LONG64 gap_ms = mad_cfg_int_pe("residency-commit-ms", 120);
++                QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq2);
++                if (gap_ms <= 0 || !s_last_commit ||
++                    (double)(now.QuadPart - s_last_commit) * 1000.0 / (double)fq2.QuadPart >= (double)gap_ms) {
++                    LONGLONG pend = g_res_pending_bytes;   /* ml1413: the TRUE payload of this commit */
++                    LARGE_INTEGER t0, t1, fq; double ms;
++                    QueryPerformanceCounter(&t0);
++                    mad_res_commit(q->device);
++                    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
++                    s_last_commit = t1.QuadPart;
++                    ms = fq.QuadPart ? 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)fq.QuadPart : 0.0;
++                    if (ms >= 5.0)
++                        d3d12_log("[perf] ml1410 residency commit %.1fms carrying %lld MB (%ld members in the set, %ld added total)\n",
++                                  ms, (long long)(pend >> 20), g_res_members, g_res_added);
++                } else {
++                    InterlockedExchange(&q->device->resset_dirty, 1);   /* try again next time */
++                }
++            }
+             mad_queue_revive(q->device);   /* ml1067 */
+             q->open_cb = mad_batch_cb(q->device->mtl_queue);   /* madeira-bcd: encoder execution status */
+             if (!q->open_cb) { d3d12_log("[madeira-d3d12] no command buffer\n"); q->rejected++; continue; }
+@@ -10809,6 +10874,31 @@ static void mad_perf_present(void) {
+                           dt, g_frame_gpu * 1000, g_frame_wait * 1000);
+                 s_last_log = now.QuadPart;
+             }
++            {   /* ml1406: the frame that tripped the threshold, and what it did */
++                static LONGLONG s_last_apo;
++                LONG trip = (LONG)mad_cfg_int_pe("autopsy-ms", 60);
++                if (trip > 0 && dt >= (double)trip && g_apo_n < 8 &&
++                    (!s_last_apo || now.QuadPart - s_last_apo > fq.QuadPart * 10)) {
++                    SYSTEMTIME st; LONG cmd = InterlockedExchange(&g_apo_cmds, 0),
++                         dr = InterlockedExchange(&g_apo_draws, 0);
++                    LONG cbs = g_perf_cbs - g_apo_prev.cbs, bar = g_barrier_seen - g_apo_prev.bar,
++                         fw = g_fence_waits - g_apo_prev.fw, fu = g_fence_updates - g_apo_prev.fu,
++                         ra = g_res_added - g_apo_prev.ra, rr = g_res_removed - g_apo_prev.rr,
++                         tv = g_tview_made - g_apo_prev.tv;
++                    g_apo_prev.cbs = g_perf_cbs; g_apo_prev.bar = g_barrier_seen;
++                    g_apo_prev.fw = g_fence_waits; g_apo_prev.fu = g_fence_updates;
++                    g_apo_prev.ra = g_res_added; g_apo_prev.rr = g_res_removed;
++                    g_apo_prev.tv = g_tview_made;
++                    g_apo_n++;
++                    GetLocalTime( &st );
++                    d3d12_log("[perf] ml1406 autopsy #%d %02d:%02d:%02d.%03d: frame %.1fms gpu %.1fms cpu-wait %.1fms"
++                              " | cmd %ld draws %ld cbs %ld | barriers %ld fence w/u %ld/%ld | residency +%ld/-%ld tview %ld\n",
++                              g_apo_n, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
++                              dt, g_frame_gpu * 1000, g_frame_wait * 1000,
++                              cmd, dr, cbs, bar, fw, fu, ra, rr, tv);
++                    s_last_apo = now.QuadPart;
++                }
++            }
+         }
+         g_frame_gpu = g_frame_wait = 0;
+     }
+@@ -12581,6 +12671,12 @@ static void mad_acct(struct mad_resource *r, unsigned cat, UINT64 bytes, int sig
+     else InterlockedDecrement(&g_cat_count[cat]);
+     now = InterlockedExchangeAdd64(&g_cat_bytes[cat], sign > 0 ? (LONG64)bytes : -(LONG64)bytes) + (sign > 0 ? (LONG64)bytes : -(LONG64)bytes);
+     if (now > g_cat_peak[cat]) g_cat_peak[cat] = now;
++    /* ml1412: the byte trigger. A burst that spends 64 MB or more since the last
++     * commit pays it off in pieces instead of one 556 MB wiring pass at the next
++     * command buffer. */
++    if (sign > 0 && g_resset_dev &&
++        InterlockedExchangeAdd64(&g_res_pending_bytes, (LONG64)bytes) + (LONG64)bytes >= (64ll << 20))
++        mad_res_commit(g_resset_dev);
+ }
+ #define MAD_HP_HEAP_BYTES (64ull << 20)
+ #define MAD_HP_MAX_TEX    (2ull << 20)

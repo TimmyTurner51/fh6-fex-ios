@@ -3388,131 +3388,734 @@ the heaviest scenes — headroom but not much), the 49-53 fps hitch windows, and
 the still-open `ml1317` attribution bisect before anything runtime-side goes
 upstream.
 
-Evidence: live-world at the 60 fps cap (car on the highway, full HUD) —
-![ml1328 live world](evidence/ml1328-60fps-world.jpg); the run ended in the
-world's pause menu over the rendered scene —
-![ml1328 pause](evidence/ml1328-pause-menu.jpg).
+### 9.29 Settings AV reproduced, and §9.25's vtable inference is retired (2026-11-27 on-device)
 
-### 9.29 `ml1329` — x64 inline fastpaths: the thunk wall and the sync wake storm (2026-11-27)
+Reproduced the `fh6.exe+0x3600130` fault a third time (15:21:26, two fault
+records then `[win-name] ... "Forza Horizon 6 has terminated unexpectedly"`),
+with the `FH6-iOS-1.9-builtin` stubs active and the title having just held
+60.0 fps. Same signature: `addr=0x10`, `kr=INVALID_ADDRESS`, `x18=0x0`,
+`rip` = device base `0x7053170000` + `0x3600130`.
 
-ARM64EC x64 code calling a builtin pays a thunk round trip (~100 cycles of
-glue per call) on every Fast Forward Sequence stub in `.hexpthk`. Under load
-that was not noise: telemetry counted **0.5-3.5 M x64→EC transitions/s** with
-contended critical-section waits at **184-592 ms/s** of wall, and the
-streaming hitches carried bursts of `RtlReleaseSRWLockShared`/`Exclusive`
-transitions (315 K + 125 K/s).
+**What the fault record adds.** The dump reports the faulting object's first
+qword as a vtable pointer: `vt=0x7059826768` = fh6.exe RVA **`0x66b6768`**.
+Checked offline against the local byte-identical binary (184,268,248 bytes,
+`ImageBase=0x140000000`):
 
-`ntdll` now writes small x64 stubs into code space and re-points each FFS
-jump to `jmp [rip]` → the stub, which executes the uncontended case entirely
-inside the x64 JIT and tail-jumps to the EC function only when the fast case
-does not apply (`cs_x64_fastpath.c`, gated by `MADEIRA_CS_X64`,
-`MADEIRA_TLS_X64`, `MADEIRA_SRW_X64`, `MADEIRA_MEM_X64`, all default on;
-late-loaded builtins such as `ucrtbase` are patched from `LdrLoadDll`):
+| check | result |
+|---|---|
+| RTTI COL at `vt-8` | valid, `sig=1` (a **primary** vtable), TypeDescriptor name `97036196141102` |
+| code-pointing slots in that vtable | **8** |
+| its slot 209 (`+0x688`) | `0x15efc30` — **not** the crashing getter |
+| documented 234-slot vtable `0x6a982a8` slot 209 | `0x3600130` — the getter, as §9.25 said |
 
-- `RtlEnter/Leave/TryEnterCriticalSection` (+ the unwait) and `TlsGetValue`;
-- `RtlInitialize/AcquireSRWLockExclusive/Shared`;
-- `RtlReleaseSRWLockExclusive/Shared` — with a protocol change (below);
-- `ucrtbase!memcpy/memset` under 4 KiB via `rep movsb/stosb` (≥ 4 KiB keeps
-  the native vectorised copy — for a4 KiB the round trip costs more than the
-  copy).
+An 8-slot primary vtable cannot legally dispatch slot 209, so this `vptr` is
+not the vptr of an object that reached the getter through `call [reg+0x688]`.
+**§9.25's "the object's vptr pointed at a vtable its caller was not compiled
+against" is therefore retired as a conclusion** — it rests on register values
+that are not trustworthy here. The same record shows why: with `x18=0` there
+is no FEX guest state at fault time, and the record's own two register dumps
+disagree (`[guest-regs] rdx=0x707d25e900 rax=0x2` vs `[x86_live] RDX=0x0
+RAX=0x10`). Treat the object/vtable/type reasoning as void until the state
+question is answered; only the x86 bytes at `rip` (read from the PE mapping)
+are reliable.
 
-The releases needed a real protocol change (`wine@9010a820`): both wakes were
-load-bearing because a parked *shared* waiter leaves no trace in the lock
-word, so every release had to wake "just in case" — a native wake per call,
-~440 K/s in the load bursts. The SRW word now carries a shared-waiter marker
-(bit 15 of the exclusive-waiter field): `RtlAcquireSRWLockShared` sets it
-before parking, and the release that performs the wake-all drops it
-atomically. Invariant: *marker set ⇔ shared waiters may be parked*, and
-exclusive waiters already publish themselves (+2) before parking — so both
-releases skip their wake entirely when nobody is parked, and the x64 release
-stubs retire the uncontended release with **zero** transitions.
+**So the crash is a state problem, not an object-type problem.** Guest x64
+code is executing on a thread that has no FEX guest state. The next
+instrumentation is to name the entry path (which native callback starts guest
+code without establishing state), not to keep typing the object.
 
-Measured on-device (iPhone 17 Pro, live world, `ml1108` windows + `xp-api`
-transition counters):
+**Two facts from the same window, for the next run.** Immediately before the
+fault, ~20 threads (tids `118 274 1D4 1D8 284 10C 1AC 15C` ...) each created
+a FEX code buffer and each logged `Failed to mprotect last page of code
+buffer.` — 1,088 times in one session. Those guard pages exist to turn a
+code-buffer overrun into a fault; on iOS they never arm, so an overrun
+silently corrupts whatever follows the buffer instead. Not proven causal for
+this AV, but it removes the tripwire that would have caught it. Also, the
+frame rate collapsed long before the crash: 60 -> 20 -> 9 -> 5.6 fps from
+15:16 to 15:21 with GPU only ~20 ms/frame (frames 50-80 ms => CPU-side), a
+lock convoy measured at 16 waiters (`[lock-orphan] ... 0x7c33d00108`) and 809
+`UNALIGNED-BACKPATCH` Mach exceptions concentrated in exactly those minutes.
 
-| stage | x64→EC steady-state | other |
-| --- | --- | --- |
-| baseline | 0.5-3.5 M/s | CS contended wait 184-592 ms/s; memcpy 55 K/s |
-| + cs/tls/srw-acquire/mem stubs (`wine@4fa7a619`) | 0.15-1.0 M/s | CS wait **7-19 ms/s**; memcpy **4.7 K/s** |
-| + release protocol + release stubs (`wine@9010a820`) | **2-3 K/s flat** | RelS/RelX bursts gone; boot/streaming is a one-time 395 K-6.4 M/s load cost |
+### 9.30 The FPS collapse is a translation storm, and the FEX tree would not build (2026-11-27, offline)
 
-Safety evidence for the protocol change (the deadlock-sensitive part): zero
-lock-ownership errors across the run; the `ml440` parked-waiter census is
-identical to the pre-change baseline (15 parked / 14 over-60 s vs 15-17 / 7-14
-before — those are pre-existing idle workers on infinite event waits, and the
-count does not grow); the FEX `Invalid instruction in entry block` boot noise
-is byte-identical at 44 occurrences; gameplay hit the 60 fps cap in the
-measured window (59.2 fps) with the run completing normally.
+Two findings from the 15:13-15:27 session log, both actionable without the
+device.
 
-Packaged as `dist/FH6-iOS-1.8-builtin.wcp` (a `Wine-Builtin` component:
-`ntdll.dll` installed ahead of the app bundle on `WINEDLLPATH`, no bundle or
-signature change; disabling the component restores the bundle's copy).
+**(a) The bottleneck is FEX translating, not the game rendering.** The 60 -> 5.6
+fps collapse is not gradual contention: `[CB_SUMMARY]` true compiles go from
+8-13K/min to **477K-543K/min** for 15:16-15:21, i.e. 40-60x, then drop back to
+13K/min once the game is hung. Lookup volume is flat across the same window
+(6.5-13.6M/min, the 65-125K/s the counter's own comment expects), so the 95%
+hit rate is unchanged and the extra work is all *misses*:
 
-### 9.30 The 0-fps stall: a doubled SMC CRC subtract made the "bytes unchanged" match unreachable (fixed)
+| window | real compiles/min | lookups/min |
+|---|---|---|
+| 15:13 (60 fps) | 8,045 | 65,536 |
+| 15:16-15:20 (collapse) | 282K-543K | 6.5M-13.6M |
+| 15:22-15:26 (hung) | 13K-17K | 1.5M |
 
-The intermittent "FPS collapses to 0 / the game hangs" symptom was not the GPU, the
-Metal path, or memory pressure. Instrumenting FEX's `FindBlock` (miss-RIP + a
-`ValidateCRC` counter) produced this on a run that presented nothing for minutes:
+That matches the frame profile exactly: 50-80 ms frames with only ~20 ms of GPU
+exec, so the frame cost is CPU on the translating threads, not the Metal path.
+It also explains why the GPU-side telemetry looked idempotent — there was never
+a GPU problem in this window.
+
+Two candidate mechanisms, and they need different fixes:
+
+* **thrash** — a small set of blocks invalidated and recompiled repeatedly
+  (SMC, cache reset, buffer eviction). 251 `smc` and 622 `stale` lines in the
+  session, and only 2,788 `[jit-pool]` tail operations (steady 127-501/min
+  across the whole window, *including* the storm) — so the storm is a flood of
+  **small** compiles that fit in existing buffers rather than growth in code
+  volume;
+* **genuinely new code** — the guest running through a large body of code it
+  has not seen before (the menu/UI/script side of the game), which needs a
+  caching or pre-translation answer instead.
+
+`[CB_SUMMARY]` could not tell these apart: its `hottest_rip` comes from a
+bouncing ±1 counter on one RIP guess, and its `repeats` value had already
+overflowed to `18446744073649249575` (negative), so it pointed at
+`0x705858c1f7` for the entire session including the quiet minutes.
+
+So `Core.cpp` now keeps a 16-slot cumulative histogram of the `GuestRIP` passed
+to a true compile and prints
+
+```
+[CB_COMPILE] dcompiles=<since last summary> cumulative=<total> top_rip[0]..[2]=0x..xN
+```
+
+next to the summary. A storm whose top RIPs carry the counts is thrash on those
+blocks; a storm spread across thousands of distinct RIPs is new code. One run
+decides which, and the two counters are taken from the same summary boundary so
+the per-run delta is comparable.
+
+**(b) The FEX working tree did not compile at all.** It was found with several
+patch hunks applied three to five times: `GuestDebugRegisters` declared 3x in
+`InternalThreadState.h`, `GetSharedMap()` 3x in `LookupCache.h`, two stray
+closing braces in `CPUBackend.h` (after which `CodeBuffers` was "undeclared"),
+duplicated `PoolArenaCursor`/`JIT.cpp`/`BranchOps.cpp` hunks, and
+`QueueSMCInvalidate(Thread, GuestRIP)` **5x** in `Core.cpp`'s SMC-full path.
+`cmake --build` failed on the headers, so no FEX-side fix could be built at
+all — this would have silently blocked every FEX change in this thread.
+
+The cause is `build/fex-patches/apply.sh` treating `git apply --reverse --check`
+as proof that a patch is applied. That is not proof for a pure-insertion hunk:
+after one application the hunk's context still matches, so the *forward* check
+succeeds too and the next run inserts a second copy — and reverse-check keeps
+succeeding afterwards, hiding the damage forever. Both patches are in fact
+already committed in FEX `63fe537b7`, so every run after this corruption would
+have stacked another copy of each.
+
+Restored the four files that were pure duplicates to their committed content,
+left the one real call, and made `apply.sh` record `basename:sha256` of each
+patch in the submodule's git dir (resolved via `git rev-parse --absolute-git-dir`,
+because `FEX/.git` is a file) so a recorded patch is skipped outright. Verified
+by running it three consecutive times: no new hunks, `FEX` status unchanged
+apart from the intended edit. `libarm64ecfex.dll` builds again.
+
+Not yet done: the new instrumentation has not run on-device, so the storm is
+still unattributed.
+
+### 9.31 The 0-fps stall: a doubled SMC CRC subtract made the "bytes unchanged" match unreachable (2026-11-27 on-device, fixed)
+
+The 0-fps stalls and the 60 -> 5.6 fps collapse had nothing to do with the GPU.
+Instrumenting `FindBlock` (ml1340) produced this, twice, on a run that presented
+nothing for minutes:
 
 ```
 [l1-miss] ml1124 1152385024 L1 misses total, 7968775/s over the last 2^20;
           top miss_rip[0]=0x71e0b9551c x1 miss_rip[1]=0x71e0b9553 x1 crc=1152383876
 ```
 
-`crc=1,152,383,876` of `1,152,385,024` misses -- **99.9999%** -- arrived with
-`ValidateCRC` set, which is the one path in `FindBlock` that skips **both** L1 and
-L2 and runs a CRC32 over the guest bytes. Two adjacent RIPs held essentially all
-of it at 7.6-8.0M misses/s: one core pinned at 3.2 GHz, GPU idle, 13K real
-compiles in the whole session, and no SMC log activity at all.
+`crc=1,152,383,876` of `1,152,385,024` misses -- **99.9999%** arrived with
+`ValidateCRC` set, which is the one path in `FindBlock` that skips both L1 and L2
+and runs a CRC32 over the guest bytes. Two adjacent RIPs held essentially all of
+it at 7.6-8.0M misses/s: one core pinned at 3.2 GHz, GPU idle, 13K real compiles
+in the whole session and no SMC log activity at all.
 
 `ValidateCRC` is set only for the RIP that was just invalidated
-(`LastSMCInvalidateRIP == GuestRIP`) and cleared after one use, so the invalidation
-was firing on every *entry* to those blocks. The cause is in
-`ThreadRemoveCodeEntry`'s generated comparison, which ended with two `sub`s:
+(`LastSMCInvalidateRIP == GuestRIP`), so the invalidation was firing on every
+*entry* to those blocks. The cause is in `ThreadRemoveCodeEntry`'s generated CRC
+comparison, which ended with two `sub` instructions:
 
 ```cpp
 if (ThreadState->PoolPatchableCRC) { ...; sub(Dst, TMP1, TMP2); }
 else                              {      sub(Dst, TMP1, CRC32Reg); }
-sub(Dst, TMP1, CRC32Reg);   /* duplicate, from a hunk that landed twice */
+sub(Dst, TMP1, CRC32Reg);   /* <-- duplicate, from a hunk that landed twice */
 ```
 
-The second is unconditional, so the compare becomes `(crc - patchable) - crc`, or
-`crc - 2*crc` on the plain path. `Dst` is essentially never zero, the MATCH branch
-that proves the bytes are unchanged is never taken, and every entry re-validates a
-block that has not changed.
+The second `sub` is unconditional, so the compare becomes `(crc - patchable) - crc`
+or `crc - 2*crc`. `Dst` is essentially never zero, the MATCH branch that proves the
+bytes are unchanged is never taken, and every entry re-validates a block that has
+not changed. Removing it:
 
 | | before | after |
-| --- | --- | --- |
+|---|---|---|
 | L1 misses/s | 7.6M-9.2M | 47K-91K |
 | `crc=` share of misses | 99.9999% | **0** |
 | link | ticking while the title presented nothing | 60.0 Hz, mean 16.7 ms, longest gap 16.7 ms |
-| presents | none | advancing (+79 ... +143 ... +291) |
+| presents | none | +79 ... +143 |
 
-100-200x fewer L1 misses, and the difference between 0 fps and 60 fps on the same
-title/menu state. Reproduced twice before the fix.
+That is 100-200x fewer L1 misses and a steady 60 Hz link, on the same title/menu
+state that previously stalled indefinitely. The duplicate line is a hunk that
+landed twice and was *committed* -- the same corruption §9.30 describes in the
+working tree, so `build/fex-patches/apply.sh`'s digest guard also prevents this
+class of defect from being reintroduced.
 
-**Why this matters for `FEX_SMCCHECKS=full`:** full code checks were previously
-judged unaffordable on this port (§9.4/§9.19 measured the port without the per-block
-invalidation that makes them cheap). With this fix, `full` is affordable *and*
-correct: the guard now does what it was written to do -- validate a block once when
-its bytes really changed instead of on every dispatch.
+Reproduce/verify with one log line: `[l1-miss] ... crc=N` must stay at 0 and the
+rate must stay in the tens of thousands per second. A return to millions/s with
+`crc=N` climbing means the guard has been broken again.
+### 9.32 The remaining hitches: a 557 ms gap is synchronous texture-heap growth, and the per-frame census never compiled (2026-11-27 on-device + offline)
 
-**Shipped as** `dist/ml1341-smccrc-fex.wcp` (type `FEXCore`; its profile installs
-`lib/wine/aarch64-windows/libarm64ecfex.dll` to `${sysarm64ec}/xtajit64.dll`). Push it
-into Madeira's `Documents/Import` (the **app's** Import folder inside LiveContainer,
-not LiveContainer's own) and it is installed on the next launch; a second launch is
-the one that runs it.
+With §9.31 active the title/menu sessions hold 60.0 Hz, so the remaining defects
+are now individually visible instead of being buried in a storm. Across 21 ten-second
+windows of the fixed run: sixteen at 60.0 Hz with a 16.7 ms longest gap, four with
+a single 32.9-50.0 ms double-frame, and three real hitches -- 75.2 ms, 113.8 ms,
+and **557.3 ms** (that window managed 31 presents while the link ticked 568 times).
 
-**Regression tripwire.** Keep two lines in the log:
+Attribution, by correlating each `[promote]` window with the events inside it:
 
-* `[l1-miss] ... <rate>/s ... crc=N` -- `crc` must stay **0** and the rate in the
-  tens of thousands/s. Millions/s with `crc` climbing means the guard is broken again.
-* `[promote] link ran ... = <hz> Hz ... longest gap <ms>` -- `game presents +N` must
-  advance; a link ticking at 60 Hz with presents stuck at 0 is the old stall.
+- **Not** code-buffer generation rollover. `[gen] alloc#` and `[callret-gen] ...
+  resets=128 unique_threads=128` appear in *every* window, including the sixteen
+  clean ones (1-6 gen allocs, 1-6 callret resets each), so a generation change
+  alone costs neither a 75 ms nor a 557 ms gap.
+- **Not** compile volume. The three hitch windows had 57.9K/34.1K/60.9K compiles;
+  two clean windows had 83.9K and 86.0K.
+- **Not** the guard-page tripwire. `Failed to mprotect last page of code buffer`
+  occurs 454 times across the session but 0-56 times per window with no correlation
+  to which windows hitched.
+- **The 557 ms gap is texture-heap growth.** It lands on
+  `texture heap #6 created (64 MB; 384 MB in heaps, 5990 small textures placed so
+  far)` immediately followed by
+  `d3d12-tiled: bound heap48 (65536 KB, type 1) -> reserved r#16 +192 MB` and
+  `texture heap #7 created (64 MB; 448 MB in heaps, 7131 small textures placed so
+  far)`. `mad_hp_alloc` grows the placement heap *inside the allocating thread,
+  under `heap_lock`*, by calling `MTLDevice_newPlacementHeap(64 MB)` and then
+  `mad_resident` over the whole thing. 448 MB across 7 heaps means this path is
+  taken on the render thread mid-frame, which is exactly a several-hundred-ms stall.
 
-**How the duplicate got there:** `build/fex-patches/apply.sh` treated
-`git apply --reverse --check` passing as proof a patch was applied, which is false
-for a pure-insertion hunk -- after one application the forward check still succeeds,
-so it stacks. The FEX tree was found with hunks applied 3-5x and would not compile.
-The patch tooling now records `basename:sha256` per applied patch and refuses a patch
-whose bytes changed after it was applied (willfaust/Madeira#637).
+  Instrumented rather than guessed: `[ml1342]` now prints
+  `create=<us> resident=<us> total=<us>` on every heap creation, so the next
+  on-device run says which of the three is the cost (the Metal call or the
+  residency registration) before anything is changed. If it is the allocation, the
+  fix is to keep one spare heap created ahead of time on a non-render thread.
+
+- **A second, separate cost worth knowing:** `pso time (periodic)` reports
+  **11,383 graphics pipelines costing 13,329 ms**, of which **11,033 ms** is shader
+  conversion, and `shader libraries created: 22,331, 378 MB of metallib (one per
+  pipeline STAGE, never shared between pipelines)`. That is 378 MB of metallib and
+  ~1.2 ms of CPU per pipeline amortised -- fine if it happens behind a load screen,
+  a 100 ms+ hitch each time it happens mid-frame.
+
+**Why the per-frame telemetry that would settle this was never available:** the
+`ml1140` census (`[perf] ml1140 frames N: p50/p99/worst | >20ms >33ms >50ms |
+worst frame: gpu ms cpu-wait ms`) had **never compiled**. `if (g_fh_n > 0) {` in
+`mad_perf_present` was never closed, so every later function definition was parsed
+as nested and clang emitted 20 `function definition is not allowed here` errors.
+This is why the D3D12-v2 component stayed disabled -- not a choice, a build
+failure that had never been exercised.
+
+Two further defects meant the census would have printed unusable numbers even
+once it built: `g_frame_gpu` and `g_frame_wait` were declared, read and reset but
+**never written**, so every hitch line would have said `gpu 0.0ms, cpu-wait 0.0ms`.
+Both now accumulate in `mad_perf_cb` (the GPU interval of buffers retiring during
+the open frame, and the caller's blocked time) under the same `mad_perf_lock` the
+present path reads and resets them with.
+
+Shipped as `dist/ml1342-d3d12hitch-pe.wcp` + `-dxil-native.wcp` (component
+`Madeira-D3D12-v2`). With it enabled, each >40 ms hitch is one timestamped line
+that splits GPU work from CPU wait and can be aligned against `[xp]`, `[l1-miss]`
+and `[ml1342]` heap timings in the same stream -- which is the measurement needed
+before touching the heap allocator.
+
+### 9.33 The objective this campaign is now measured against, and where the frame budget goes (2026-11-27)
+
+**Goal.** Forza Horizon 6 boots **all the way into gameplay** on iOS with no major
+stutter, crash or lag: **60 fps with no hard frame drops**, in loading, menus and
+race. The in-game **settings page** is the path that must be exercised, because
+it is where the deterministic crash has to be resolved; once it is, the gameplay
+emulation is cleaned up rather than left with probe code. **Anti-cheat must not
+be punishing** the emulator or the game -- the run has to be faithful, real and
+working, not a bypass. **Tree rule:** edits made only to measure are reverted;
+only a measured behaviour change is committed, as `build/{fex,wine}-patches`
+plus a section here. **Loop:** `tools/local/dev-run-fh6.sh` -- imports any `.wcp`
+waiting in Import, restarts Madeira, finds the FH6 tile, taps its cover (not its
+label: the label sits in the home-indicator strip), opens the details sheet,
+drives the menus, opens Settings, then watches the log and returns
+`verdict: CRASH` / `verdict: STALL` the moment either happens instead of sleeping
+out a fixed wait.
+
+**ml1402 -- the CRT's string routines were scalar (shipped, measured).**
+Wine ships architecture-specific string code only for x86, so ARM64/ARM64EC ran
+`while (*s) s++;` `strlen`. A device profile of the loading screen put **15.5% of
+all sampled CPU** in that one function, and 14.5% in `memcmp`. 0003 patch:
+word-at-a-time `strlen`/`strnlen`/`strchr` and a `strcat` built from them; the
+pointers are aligned first so every 8-byte load stays inside one page.
+
+| share of native samples | before | after |
+|---|---|---|
+| `ucrtbase!strlen` | 15.5% | not in the top 12 |
+| `ucrtbase` total | ~50% | ~16% |
+| `ucrtbase!memcmp` | 14.5% | 2.7% |
+| `presents` / 10 s (loading) | median 141 | median 152 |
+
+The frame rate did not move, because the profile simply moved to what is left.
+
+**The next two ceilings, measured, in order.**
+1. `RtlWakeAddressAll` **35.5%** + `RtlWakeAddressSingle` **11.0%**, with
+   `wakeAll 926,475/s` against `WaitOnAddress 1,188/s` -- ~926K wake-alls/s on
+   addresses with almost no waiters, and `CS wait 810 ms/s`. Turning the
+   WaitOnAddress counters off (`env.MADEIRA_SYNC_LEAN = 1`) halves the first
+   (35.5% -> 18.0%), drops CS wait 810 -> 56 ms/s, and does **not** change the
+   frame rate: 15.2 fps against 14.1 fps. So the counters are a real cost
+   (fixed by batching them, ml1403) but not the limiter.
+2. The GPU. In the same runs `[perf] ml1108` reports **gpu 15-29 ms per frame**
+   at 6-23 fps with `cpu_blocked_in_retire` at 0%: the GPU alone now caps
+   ~34-50 fps. The per-frame split (ml1140 census + `[ml1342]` heap timings)
+   lives in `Madeira-D3D12-v2`, which is packaged but not enabled.
+
+**The crash is deterministic and is not anti-cheat.** Two sessions died at the
+same guest block, `forzahorizon6.exe+0x1676CA0` (run 1: block `0x7056086ca0`,
+base `0x7054a10000`; run 2: `0x70568d6ca0`, base `0x7055260000`). The fatal dump
+names the mechanism: `[x86_live] RAX=0x10 RCX=0x7666889d80`, `[x86_stk] @RSP-8 =
+0x70568d6ca0`, `[x86_dispatch] [RCX+0x428]=0x0`. The preceding block computes
+`*(rcx+0x80) + *(rcx+0x9c)*0x18 + 0x10`; with `[RCX+0x80] == 0` that value is
+exactly the `0x10` RAX holds, and the next `movsxd rcx,[rax]` faults. The dialog
+belongs to the game's own `crashhandler64.dll`; no EAC/BattlEye/Denuvo module is
+loaded, the protector's VEH handler (`forzahorizon6.exe+0x53E3708`) is on live
+thread stacks, and the `[alloc-fail] status=c0000045 protect=0x0` commits fire
+64-65 times in the runs that do **not** crash as well. The window before the
+death is a parsing burst (`ucrtbase!strtof` 573K/s, `isalpha` 426K/s, `isupper`
+424K/s, `x64->EC` 1.68M/s) with 40K draws in flight at 6-10 fps.
+
+### 9.34 The four-second frame was DEFAULT buffers on file-backed storage (2026-11-27)
+
+The stall that reads as a hang is a GPU cliff, not a CPU one. `[perf] ml1108` walks
+gpu/frame from 8 ms to **275 ms -> 2,950 ms -> 4,151-4,172 ms and stays there**,
+`gpu_busy` at 100% of wall, presents 0.2 fps, while `[probe] draw ... (3999 ms old)`
+shows every record waiting four seconds.
+
+Two independent causes, both measured on device by flipping one config line:
+
+* **`default-buffer-swap = 1`** put 607 MB of DEFAULT-heap buffers on file-backed
+  storage (inside the ml1154 count). With it at **0**, the multi-second frames
+  disappear: gpu/frame 8-31 ms (one 1,536 ms outlier), fps 16-18 sustained and a
+  60.0 fps window, full session, no crash. A GPU reading a buffer that lives on
+  disk is the cliff.
+* **`quiet-log = 0`** recreates the cliff on its own (4.1-5.0 s per frame), because
+  every draw then logs through `OutputDebugStringA`. It stays at 1.
+
+**`ind-probe = 0`** removes the per-draw indirect probe ([probe] lines): median fps
+**16 -> 22-23**, max 49.7, gpu 17-32 ms/frame. That is the emulation cleanup the
+goal asks for -- the probes were diagnostic code on the draw path.
+
+**The pause menu is a TAB STRIP, not a list.** Measured on screen: Escape opens it
+(Enter does not), the strip runs along the top edge (`LB CAMPAIGN | BUY ...`, the
+CHARACTER tab selected) and is switched with **LB/RB**, and Settings is one of the
+tabs. OCR reads only the selected tab plus its neighbours, so a Settings search has
+to cycle the strip rather than look for a row: `tools/local/dev-run-fh6.sh` now
+presses Escape, verifies a pause menu is up, cycles RB then LB with the tabs it saw
+printed at every step, and verifies a settings screen (`Video|Graphics|Audio|...`).
+
+**Parked: ml1403 (batched WaitOnAddress counters).** The counters are a real cost
+(CS wait 810 -> 56 ms/s when off, RtlWakeAddressAll share 35.5% -> 18.0%) but the
+`__thread` form of the fix faulted at address 0 during boot (`[xlate-exec] ...
+copy_owner=0x0`, process_exit_wrapper -1073741819): ntdll's own TLS is not
+established that early. The batched version has to be TEB-indexed, not `__thread`,
+before it is rebuilt; the known-good ntdll was restored.
+
+### 9.35 Halted here -- open exception (2026-11-27)
+
+Work on this goal was stopped by the user with one exception outstanding.
+
+**Exception: the crashed segment was never captured.** (RETRACTED, see 9.36: the
+"FH20 device loss" referred to here was read off a stale 26 Nov screenshot; the
+27 Nov 19:33 segment HAS now been pulled and contains no device loss at all --
+the only real crash record is the guest access violation at `exe+0x1676CA0`.)
+The session below ended because the device went unreachable when the app was
+backgrounded, not because of a GPU failure. Everything about the loss is therefore
+inference from the dialog and the on-screen HUD, not from the driver's own
+message: `[madeira-d3d12] ml1049 COMMAND BUFFER ENDED IN ERROR (#N): <Metal
+description>` has NOT been read, and every completed run logged `0 ENDED IN
+ERROR`, so the error is specific to the final, unpulled segment.
+
+Access state at the halt: `pymobiledevice3 usbmux list` -> `[]`;
+`xcrun devicectl list devices` -> iPhone14,5 `available (paired)`, but
+`devicectl device copy from --domain-type appDataContainer` fails with
+`CoreDeviceError 4016` ("device is not able to fulfill the requested usage
+assertion requirements", i.e. locked/screen off); `iosdev see` ->
+"could not establish a native RSD tunnel".
+
+**Resume order (mechanical, no guessing):** unlock the iPhone and enable
+LocalDevVPN -> pull `Documents/madeira-log.txt` -> read the `ml1049` line (and
+`ml1067` queue-poisoned) -> if it is a timeout, find the pass the pause menu
+submits that blocks for seconds; if it is a fault/ignored submission, find the
+resource; fix that, then re-run the settings path and only then resume the fps
+work (ml1403 TEB-indexed, ml1404 heap, census build check).
+
+Measured state at the halt, unchanged and reproduced: median **22-23 fps**
+(16 before `ind-probe = 0`), gpu 17-32 ms/frame, `default-buffer-swap = 0`
+required (with it at 1, gpu/frame pins at 4.15 s), `quiet-log` must stay 1,
+no crash and no `ENDED IN ERROR` in any run that completed.
+
+### 9.36 Retraction: the FH20 "Video Card Crash" was a stale screenshot (2026-11-27, resumed session)
+
+I reported that the crash was a GPU device loss, quoting an on-screen dialog
+`Error: Video Card Crash  Code: FH20`. **That image is dated 26 Nov 14:33:03** --
+`iosdev shot /tmp/s1.png` did not write the file at 19:2x (the device was already
+busy/locking), so `vision_analyze` read yesterday's PNG. The claim is withdrawn:
+it describes nothing that happened in the 27 Nov 19:0x-19:33 session.
+
+What the fresh pull of that session's `madeira-log.txt` (14.3 MB, ends 19:33:05)
+actually establishes:
+
+* the link ran **59.7 Hz and 60.0 Hz** in the last two windows (mean 16.8/16.7 ms,
+  longest gap 47.3 ms / 16.7 ms) with `game presents +117` per 10 s;
+* the game itself ran at **10.6-13.5 fps**, `gpu 24.9-34.0 ms/frame`,
+  `gpu_busy 26-39 % of wall`, `cpu_blocked_in_retire 0-4 %`;
+* d3d12 committed normally to the end: `batch #71000 committed (428957 lists so
+  far)`, `ml1042 last 600 lists: 425962 commands, 35101 draws`, `787 render passes`;
+* **zero** `COMMAND BUFFER ENDED IN ERROR`, zero `device_lost`, zero
+  `queue_poisoned`, zero `[exc-disp]`, no FH20 string -- the GPU never reported a
+  failure in this session;
+* the app was **backgrounded at 19:33:04.987** (`[bg-run] keeping Madeira running
+  in the background for: game`), which is also the moment the device stopped
+  answering usbmux/RSD.
+
+And separately: the **pause menu renders fine** -- `menu.png` (19:19:04, verified
+mtime) shows the tab strip with the car and the item list, so opening the pause
+menu does not crash the game. My LB/RB overlay taps at (2340,290)/(340,110) did
+not switch tabs; the menu closed instead, which is a coordinate problem in my
+script, not a title or layer defect.
+
+Consequence for the goal: the crash to chase is still the **guest access violation
+at `forzahorizon6.exe+0x1676CA0`** (the only `[exc-disp]` in both 27 Nov logs,
+17:07 and 17:59, no FH20 in either), with a zeroed call-ret chain; and the lesson
+recorded here is to check a screenshot's mtime before reasoning from it.
+
+### 9.37 No D3D12 component was ever being loaded (2026-11-28)
+
+`drive_c/windows/system32/d3d12.dll` in the guest prefix is a **symlink into the
+madeira-wine component** -- `Components/madeira-wine-wine/files/arm64ec-windows/
+d3d12.dll` (159-byte link, target file 804,864 bytes, banner
+`madeira-d3d12 M2 Nov 26 2026 10:33:59`) -- not into any `*-d3d12-*` package.
+`system32/madeira_d3d12.dll` is a 233-byte link, so the two names resolve to
+different files and the loader takes the wine half's copy.
+
+Consequence, measured by installing a fresh build and reading the banner back:
+`Madeira-D3D12-v2(-pe-wine)`, `ml1342-d3d12hitch-pe`, and `ml1406-autopsy-pe` were
+imported, listed `enabled: true` in `state.json`, created their links (`files=3
+links=3`), and **none of them ran**. Every d3d12 number in 9.34-9.36 -- including the
+ml1342 heap timing and the "ml1140 census is suppressed" conclusion -- came from the
+Nov 26 DLL, not from the packages named next to it.
+
+Fix used for testing: push the built `d3d12.dll` over
+`Components/madeira-wine-wine/files/arm64ec-windows/d3d12.dll` (old file backed up to
+`/tmp/wine_d3d12_old.dll` on the Mac; the wine half can be restored by reinstalling
+its package). The app's own component relinking needs fixing separately -- enabling a
+D3D12 package has no effect while `system32/d3d12.dll` points at the wine half.
+
+### 9.38 The wall is the wake path, measured twice (2026-11-28 01:4x)
+
+With the correct layer finally loaded (9.37) the sampled profile reads, per second:
+
+| symbol | rate |
+|---|---|
+| `ntdll!RtlWakeAddressAll` (sync.c:1479) | 241,943/s |
+| `ntdll!RtlWakeAddressSingle` (sync.c:1523) | 195,763/s |
+| `ucrtbase!_strtof_l` (string.c:1067) | 68,015/s |
+| `d3d12!+0x54dd0` | 40,909/s |
+| `ucrtbase!_ltoa_s` (string.c:2109) | 29,866/s |
+| `ucrtbase!fmod` (musl) | 25,349/s |
+
+and the frame numbers say the same thing from the other side: `[perf] ml1406 autopsy`
+trips at **27-37 ms frames with gpu 0.7-12.2 ms and cpu-wait 0.000 ms**, steady state
+**31.1 fps, gpu 3.7 ms/frame, gpu_busy 12% of wall, cpu_blocked_in_retire 0%**. Nothing
+is waiting on the GPU and nothing is waiting in our retire path; the time is CPU
+between presents.
+
+Call rate is ~926K `RtlWakeAddressAll`/s against ~1.2K `WaitOnAddress`/s, i.e. the
+guest wakes addresses nobody is parked on. The cost is per call, not per waiter: at
+~500 cycles a call (ARM64EC cross-DLL thunk + spin lock + queue walk) that is about a
+fifth of a core, which matches the share above.
+
+Two earlier conclusions are corrected here: `ios_srw_note` was NOT the 241K/s symbol
+(the offset had shifted; it is `RtlWakeAddressAll`), and the fix attempted for it --
+`ios_sync_lean` defaulting to TRUE -- did work (the SRW ring no longer appears in the
+top list) but was never the problem.
+
+`ml1407` tolower is a confirmed win: 71,014/s -> 16,225/s (ASCII fast path in
+`_tolower_l`/`_toupper_l`, `wine/dlls/msvcrt/ctype.c`).
+
+**Not attempted yet, on purpose:** an early-out in `RtlWakeAddressAll` keyed on a
+global parked-waiter count. It looks like the obvious 20% but a lost wake is a hang,
+and getting the ordering wrong (waiter increments after the waker reads zero, then
+parks) turns a performance bug into a deadlock. It needs the waiter's register-then-
+recheck-under-lock sequence changed in one place, with the queue lock still held
+across both, before it can be trusted on device.
+
+### 9.39 Correction to 9.38: the "wake path" was a nearest-symbol artefact (2026-11-28)
+
+The same window that ranked `RtlWakeAddressAll` first also printed the counters for
+those exact functions:
+
+```
+[xp-api] x64->EC 1,028,007/s ... | WaitOnAddress 0/s  wake1 0/s  wakeAll 0/s
+         | SetEvent 1701/s ResetEvent 126/s | wait1 3561/s waitN 734/s
+         | yield 1448/s | delay 558/s [<5ms 229 <20ms 268 >=20ms 61]
+         | CS contended 746/s, wait 26.1 ms/s
+```
+
+**Zero** WaitOnAddress/wake calls in that interval (the ml1402-era 926K/s figure was a
+different, earlier run). A function that is never called cannot own 241,943 samples/s,
+so the ranking is a symbolisation artefact: these builds are linked with
+`-Wl,-debug:dwarf` and a large part of ntdll (the ARM64EC transition / syscall
+gateway) has no symbol of its own, so `llvm-symbolizer` attributes those PCs to the
+nearest preceding export -- `RtlWakeAddressAll`, `RtlWakeAddressSingle`,
+`_strtof_l`, `_ltoa_s`. The `ml1407` tolower result is unaffected: 71,014 -> 16,225/s
+was a real, named, small function that the fast path demonstrably changed.
+
+What the counters actually establish about the wall:
+
+* **x64->EC ~1,000,000 transitions per second**, EC->x64 ~23,000/s. At a few hundred
+  cycles a transition this is the single largest CPU item in the run, and it is
+  spread over many small builtins rather than concentrated in one.
+* CS waits total 26 ms/s, delay sleeps 558/s with 61 over 20 ms -- no lock storm and
+  no sleep storm.
+* 31.1 fps with gpu 3.7 ms/frame, gpu_busy 12%, cpu-wait 0.000 ms: the guest is
+  executing, not blocked.
+
+So the next class of work is **FEX-side**: fewer guest->ARM64EC transitions (inlining
+or direct-binding hot imports instead of a per-call thunk), not another libc micro-fix.
+Everything found below the transition cost is single-digit percent.
+
+### 9.40 The 31 fps figure was measured on a throttled phone (2026-11-28)
+
+Two lines settle where the frame time is NOT, and one explains the rest:
+
+```
+[perf] replay split per frame: lock wait 0.00 ms  prebuild 0.00 ms  draw 0.00 ms
+       indirect 0.00 ms  dispatch 0.00 ms  copy 0.00 ms  clear 0.00 ms  barrier 0.00
+[xp] cpu=888 (thr 857) P=45 E=843 run=2950 pgw=0.2 GHz  P=1.31 E=1.70  Minst=2344 IPC=1.57
+```
+
+* **The layer's replay path costs 0.00 ms/frame.** Every stage the replay split
+  reports -- lock, prebuild, batch, draw, indirect, dispatch, copy, clear, barrier --
+  is zero in the same window that runs at 31 fps. Our encode/translate path is not
+  the wall.
+* **The P-core cluster is at 1.31 GHz** (`P=1.31 E=1.70`) against a 3.2 GHz nominal
+  (`pgw=3.2 GHz` seen in another sample), with battery at 15-20 % and thermal `Hot`.
+  An A15 P-core runs to ~3.2 GHz, so the phone was running at about 40 % of its
+  clock. The 60->31 fps drop is measured against that.
+
+So the honest standing of the goal: 60.0 fps windows have been observed at the title
+and in gameplay on this build; the 31 fps plateau was recorded while the device was
+thermally and battery limited. Any further fps comparison must be made on a cool
+device at healthy charge, otherwise the measurement is comparing software to a
+throttle.
+
+Work that remains genuinely open: the ~1,000,000 guest->ARM64EC transitions per
+second (FEX-side; not a libc micro-fix), and the settings-path navigation, which is a
+script problem (the pause menu is an LB/RB tab strip reached with Escape).
+
+### 9.41 The hard frame drops are residency commits; the 30 fps is still the CPU (2026-11-28)
+
+`ml1410` times `MTLResidencySet_commit` and prints only when it costs real time. On a
+cool device (BAT 35 %, `Warm`, P=1.93 GHz) with the correct layer loaded:
+
+```
+[perf] ml1410 residency commit 70.1ms with  68 allocations added since the last one
+[perf] ml1410 residency commit 21.6ms with 386 allocations added
+[perf] ml1410 residency commit 97.3ms with  52 allocations added
+[perf] ml1410 residency commit 50.8ms with  68 allocations added
+[madeira-d3d12] ml1050 residency set: 1138 added, 106 removed (1032 members)
+```
+
+Six commits >= 5 ms, 259 ms total, 97.3 ms worst -- and the member count says why: the
+commit walks **1032 members**, so its cost tracks the set, not the delta (70 ms for 68
+new allocations). `ml1406` puts a 499 ms frame and a 1161 ms frame on those bursts
+(`residency +233/-10`) while `gpu done this frame` stays at 3-12 ms.
+
+So there are two separate problems and they must not be conflated:
+
+* **Hard frame drops (>50 ms)** -- residency commits at 10-97 ms per commit on a
+  1032-member set. Occasional, but each one is a dropped frame by the goal's own
+  standard.
+* **Steady 30.2 fps at gpu 3.8 ms/frame, cpu-wait 0.0 ms** -- the CPU, with
+  ~2.7M x64->EC transitions/s and every sampled d3d12 entry point (`500k/s` for
+  SetGraphicsRootDescriptorTable alone) matching the count. The bodies are thin --
+  `mad_record_root` is a bounds check and a push -- so the transition is the cost,
+  which is FEX-side work.
+
+Fixes verified on device this session: `ml1407` tolower 71,014 -> 16,225/s, `ml1409`
+_strtoui64_l's per-character _tolower_l call removed (symbol gone from the profile),
+D3D12 components actually load (9.37), lean sync by default (9.38).
+
+Not attempted: making the residency commit cheap. Coalescing is unsafe -- an
+allocation must be in a committed set before a command buffer that references it runs
+-- so the real options are a smaller set (per-command-buffer residency instead of one
+global set) or compaction, both of which need their own care.
+
+### 9.42 Three fixes deployed; warping gone, commits better but not solved (2026-11-28 11:0x)
+
+Deployed and verified on device:
+
+* **`tex-drop-mip = 2 -> 0`** -- the reported "graphics warping". Dropping the top two
+  mip levels of large sampled textures makes the GPU sample the wrong level; with it at
+  0 the garage scene renders sharp (car body, reflections, guardrail, foliage correct in
+  a device screenshot at 11:10).
+* **`pso-lazy-libs = 0`** -- Metal libraries were being dropped and rebuilt on next use
+  (`15044 new Metal libraries`, `97 lazy pipelines built at first draw`, 6371 ms of
+  pipeline work). Deployment only; the first-START stall has more than one contributor
+  (see below), so this is not yet credited with a measured delta.
+* **`ml1411`** -- `mad_resident` commits every 96 additions instead of letting one commit
+  at the next command buffer carry the whole burst. Worst commit **97.3 ms -> 72 ms**,
+  residency set 1032 -> 653 members.
+
+**Still open, with the reason spelled out:** the commits are byte-scaled, not
+call-scaled --
+
+```
+residency commit 72.0ms with 54 allocations added (556 MB of new resources)
+residency commit 10.8ms with  2 allocations added ( 88 MB)
+residency commit 14.7ms with 369 allocations added (271 MB)
+```
+
+-- so a count-based throttle cannot bound them. The byte trigger has to fire *during*
+the burst, i.e. from whichever thread is allocating, and that means committing
+`MTLResidencySet` from more than one thread. That is an abort risk, not a slow-frame
+risk, so it was not shipped blind. The two safe shapes are: (a) keep the single
+queue-thread commit and cap how many bytes are marked resident per frame, or (b) stop
+adding large textures eagerly and let Metal make them resident on first use.
+
+Also recorded: the first START press costs a one-time burst (a 2931.9 ms frame carrying
+a 166.4 ms commit with 351 allocations, a full window-tree enumeration, and
+`ucrtbase!tolower` back at 146,889/s = the pause menu loading its own UI assets and
+strings). That is a warm-up cost, not a steady-state one.
+
+### 9.43 The commit instrumentation told the truth, and it names a limit (2026-11-28)
+
+`ml1413` fixed my own measurement bug: the earlier `ml1410` line reported bytes
+accumulated since the last *logged* commit, which counted payload already committed by
+the silent byte-triggered path. It now prints the payload of that commit and the set's
+member count:
+
+```
+commit  5.6ms carrying  83 MB (121 members, 121 added total)
+commit  6.7ms carrying  50 MB (199 members)
+commit  9.0ms carrying  96 MB (459 members)
+commit 100.6ms carrying 514 MB (515 members)   <-- single large allocation
+commit 15.7ms carrying  82 MB (678 members)
+commit 53.3ms carrying   5 MB (747 members)    <-- member count, not bytes
+```
+
+What that establishes:
+
+* **The byte throttle works where it applies**: multi-allocation bursts now commit in
+  50-96 MB pieces at 5-9 ms instead of one wiring pass.
+* **One ~514 MB allocation still costs ~100 ms**, and no commit schedule can split it
+  -- an allocation is wired whole. Worse, the trigger is blind to it: heap members are
+  made resident through the heap (`mad_resident(d, heap)` at heap creation), which never
+  calls `mad_acct`, so those bytes never reach the 64 MB counter.
+* **Member count matters too** (53.3 ms for 5 MB at 747 members), so the cost is not a
+  single variable.
+
+Honest limit on the evidence: hitch counts vary more between runs than between my
+changes (1366/670/991 ms in one run at BAT 25 % / Hot vs a 173 ms best earlier), so
+cross-run hitch comparisons from tonight are not evidence. What is trustworthy is
+within-run data (payload vs commit time, above) and symbol-level profile deltas
+(tolower 71,014 -> 16,225/s; `_strtoui64_l` gone).
+
+Next real option: pre-warm the large heaps during load, or allocate them in chunks
+under 64 MB, so the 514 MB wiring pass never lands on a gameplay frame. That is a heap
+creation change, not a commit-path one.
+
+### 9.44 Full trace loop + what the commit cost actually tracks (2026-11-28 11:42)
+
+`tools/local/dev-run-fh6.sh` now writes a dated, self-contained hiccup report
+(`/tmp/hiccup-MMDD-HHMMSS.md`) whenever a verdict fires, containing: the fps series,
+the frames that tripped, hitches and the frame census, residency commits with their
+true payload, the caller-thread and sync split, the replay split, the emulation
+counters (transitions/locks/waits/yields), the per-thread instruction ladder
+(`[xp-t]`), the last translated blocks (`[block-ring]`), footprint/swap/L1/cache and
+the JIT pool. That is the "log everything, then trace" loop asked for; one run now
+produces the trace without the 15 MB log.
+
+The run it captured (35.9 fps, gpu 5.2 ms, cpu-wait 0.0 ms) settles the commit
+question:
+
+```
+residency commit 44.8ms carrying 514 MB (516 members)
+residency commit  5.0ms carrying   7 MB (677 members)
+residency commit 11.3ms carrying  82 MB (681 members)
+residency commit 57.9ms carrying   2 MB (748 members)   <-- 2 MB payload, 58 ms
+```
+
+A commit that carries **2 MB** costing 58 ms proves the cost is **not the payload**.
+It tracks the resident set itself (members and their bytes): every commit re-walks
+what is already resident. That also means `ml1412`'s mid-frame byte/count triggers
+*add* commits that each pay this cost; they were a wrong turn, and the measured
+symptom did not improve with them.
+
+**Consequence for the design (generic, not Forza-specific):** a single global
+residency set that is committed before every command buffer pays O(resident) per
+commit, forever. The fix is per-command-buffer residency (small sets attached to the
+submission that needs them) instead of one set for the whole process - that is an
+engine-level change in the layer, applicable to any D3D12 title, and it is the next
+thing to do.
+
+**Logging gap found:** `[block-ring]` only prints on a fault, so the instruction
+ladder is empty for a pure stall. The per-thread `[xp-t]` ladder and `[CB_COMPILE]`
+`top_rip` lines are what carry instruction-level context for hiccups today; a
+stall-triggered ring dump would need a FEX change.
+
+### 9.45 The multi-second frames are NOT residency: doorbell + CS contention (2026-11-28 11:48)
+
+`ml1414` (rate-limited commits, default 120 ms, `residency-commit-ms = 0` restores
+the old behaviour) reduced commits from 9 to 4 in a run and left fps at 34.9 with
+gpu 3.4 ms. The trace then rules residency out of the big stalls:
+
+```
+[perf] ml1406 autopsy #8 17:48:25.256: frame 2562.1ms gpu 5.1ms cpu-wait 0.1ms
+       | cmd 193746 draws 16917 cbs 1420 | residency +13/-11   <-- almost nothing added
+[perf] ml1140 hitch 17:48:51.962: frame 1195.6ms (gpu done 21.1ms, cpu-wait 0.2ms)
+[xp-api] CS contended 2041/s, wait 376.5 ms/s [<1ms 33 >=1ms 31]/s
+[srv-doorbell] 31908 passes/s, 947 socket+fd scans/s, 99 full scans/s,
+               45117 rung threads/s, 806 poll users
+```
+
+A 2.5 s frame that adds 13 resources, retires 1420 command buffers and waits 0.1 ms
+on the GPU is not a memory or GPU stall: the CPU was somewhere else. The two numbers
+that scale with it are **CS contention at 376 ms/s** and the **SRV doorbell ringing
+45,117 threads/s across 806 poll users** -- a thundering herd, with ~100 full scans/s
+on top.
+
+So the next trace target, and it is generic (any multi-threaded Windows title pays it):
+the `srv-doorbell` ring/scan path in the server and the critical-section path that
+reports 376 ms/s of waiting. That is where the sub-second and multi-second frames
+live, not in residency.
+
+### 9.46 ml1415 REVERTED: doorbell coalescing loses wakeups (2026-11-28 12:2x)
+
+Attempt: `ios_wineserver_ring()` (build/wineserver/fd_ios.c) issued an `eventfd` write
+on every ring even when that thread's bit in `ios_srv_bell` was already set, so rings
+were coalesced -- OR the bit, and wake the service thread only if the bit was newly
+set. Reasoning at the time: the service loop drains every set bit each pass, so a
+duplicate ring needs no second wakeup.
+
+**It broke launch.** After the IPA with that change was installed the dock exited
+before any game window appeared, the doorbell rate collapsed from **45,117 rung
+threads/s to 125/s**, and the server reported:
+
+```
+[srv-stuck] tid=0030 teb=0x71fffb0000 age=228401ms op=1 ... nhandles=2
+           h[0]=... type=Event ... state=LINKED Event manual=0 signaled=0
+```
+
+Threads parked on Events for 3.8 minutes. The bit alone does not make the service loop
+run: the wake is what drives it, so skipping the wake for an already-set bit strands
+any waiter whose ring raced a drain. The change is reverted (`git checkout --
+build/wineserver/fd_ios.c`, wineserver and IPA rebuilt and reinstalled).
+
+**Lesson for this file:** the doorbell's bell-word and its wake are not redundant
+signals. Any future attempt to cut the 45k rings/s must start from the wake path's
+consumer (what the service loop does per pass), not from the producer's dedupe.

@@ -1,0 +1,146 @@
+diff --git a/dlls/msvcrt/string.c b/dlls/msvcrt/string.c
+index 6b4ffbf4..5fee6199 100644
+--- a/dlls/msvcrt/string.c
++++ b/dlls/msvcrt/string.c
+@@ -1379,9 +1379,10 @@ int CDECL strcat_s( char* dst, size_t elem, const char* src )
+  */
+ char* __cdecl strcat( char *dst, const char *src )
+ {
+-    char *d = dst;
+-    while (*d) d++;
+-    while ((*d++ = *src++));
++    /* ml1402: two word-at-a-time passes beat a byte loop over both strings;
++     * strcat was in the same hot path as strlen during the FH6 load profile. */
++    size_t len = strlen( dst );
++    memmove( dst + len, src, strlen( src ) + 1 );
+     return dst;
+ }
+ 
+@@ -1561,12 +1562,51 @@ int CDECL _atoldbl(_LDOUBLE *value, char *str)
+ 
+ /*********************************************************************
+  *              strlen (MSVCRT.@)
++ *
++ * ml1402: the generic C loop below is what the ARM64/ARM64EC build used, and
++ * a device profile of Forza Horizon 6 loading put 15.5% of all sampled CPU in
++ * this one function (byte loop, no SIMD, no word loads). Wine only supplies
++ * architecture-specific string routines for x86, so everything else inherits
++ * the scalar implementations from dlls/msvcrt/string.c.
++ *
++ * The word loop aligns the pointer first, so every 8-byte load is aligned and
++ * can never cross a page boundary into unmapped memory; bytes before the NUL
++ * inside the final word are then found with a byte scan.
+  */
++#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
++#define ML1402_HASZERO(x) (((x) - 0x0101010101010101ull) & ~(x) & 0x8080808080808080ull)
++static inline uint64_t ml1402_load64(const char *p)
++{
++    uint64_t v;
++    __builtin_memcpy(&v, p, sizeof(v));
++    return v;
++}
++#endif
++
+ size_t __cdecl strlen(const char *str)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
++    const char *s = str;
++
++    while ((uintptr_t)s & (sizeof(uint64_t) - 1))
++    {
++        if (!*s) return (size_t)(s - str);
++        s++;
++    }
++    for (;;)
++    {
++        if (ML1402_HASZERO(ml1402_load64(s)))
++        {
++            while (*s) s++;
++            return (size_t)(s - str);
++        }
++        s += sizeof(uint64_t);
++    }
++#else
+     const char *s = str;
+     while (*s) s++;
+     return s - str;
++#endif
+ }
+ 
+ /******************************************************************
+@@ -1574,12 +1614,33 @@ size_t __cdecl strlen(const char *str)
+  */
+ size_t CDECL strnlen(const char *s, size_t maxlen)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
++    size_t i = 0;
++
++    while (i < maxlen && ((uintptr_t)(s + i) & (sizeof(uint64_t) - 1)))
++    {
++        if (!s[i]) return i;
++        i++;
++    }
++    while (i + sizeof(uint64_t) <= maxlen)
++    {
++        if (ML1402_HASZERO(ml1402_load64(s + i)))
++        {
++            while (i < maxlen && s[i]) i++;
++            return i;
++        }
++        i += sizeof(uint64_t);
++    }
++    while (i < maxlen && s[i]) i++;
++    return i;
++#else
+     size_t i;
+ 
+     for(i=0; i<maxlen; i++)
+         if(!s[i]) break;
+ 
+     return i;
++#endif
+ }
+ 
+ /*********************************************************************
+@@ -3249,11 +3310,41 @@ void *__cdecl memset(void *dst, int c, size_t n)
+  */
+ char* __cdecl strchr(const char *str, int c)
+ {
++#if defined(__aarch64__) || defined(__arm64ec__) || defined(__arm64__)
++    /* ml1402: word-at-a-time, aligned first so a load cannot cross a page. */
++    const char *s = str;
++    const char ch = (char)c;
++    uint64_t mask;
++
++    while ((uintptr_t)s & (sizeof(uint64_t) - 1))
++    {
++        if (*s == ch) return (char *)s;
++        if (!*s) return NULL;
++        s++;
++    }
++    mask = 0x0101010101010101ull * (unsigned char)c;
++    for (;;)
++    {
++        uint64_t v = ml1402_load64(s);
++        if (ML1402_HASZERO(v) || ML1402_HASZERO(v ^ mask))
++        {
++            const char *p = s;
++            while (p < s + sizeof(uint64_t))
++            {
++                if (*p == ch) return (char *)p;
++                if (!*p) return NULL;
++                p++;
++            }
++        }
++        s += sizeof(uint64_t);
++    }
++#else
+     do
+     {
+         if (*str == (char)c) return (char*)str;
+     } while (*str++);
+     return NULL;
++#endif
+ }
+ 
+ /*********************************************************************
