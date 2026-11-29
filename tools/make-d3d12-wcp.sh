@@ -38,7 +38,7 @@ cat > "$PE/profile.json" <<EOF
   "type": "Wine",
   "versionName": "$VERSION",
   "versionCode": 1,
-  "description": "Madeira D3D12 PE override (d3d12.dll + d3d12core.dll + madeira_d3d12.dll): per-frame autopsy (ml1406) and residency-commit instrumentation/rate limit (ml1410-ml1414). Generic: no title-specific code.",
+  "description": "Madeira D3D12 PE override (d3d12.dll + d3d12core.dll + madeira_d3d12.dll): per-frame autopsy (ml1406), residency-commit instrumentation/rate limit (ml1410-ml1414) and spare placement-heap prefetch (ml1415: the kernel heap allocation moves off the thread that gates the frame). Generic: no title-specific code.",
   "files": [
     { "source": "files/lib/wine/arm64ec-windows/d3d12.dll",         "target": "\${sysarm64ec}/d3d12.dll" },
     { "source": "files/lib/wine/arm64ec-windows/d3d12core.dll",     "target": "\${sysarm64ec}/d3d12core.dll" },

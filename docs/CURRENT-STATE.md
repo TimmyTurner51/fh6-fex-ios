@@ -83,6 +83,13 @@ hunt now lands at `0x14d400000` and the displacement fits.
 - `tools/live-monitor.sh <dir> [interval] [dip-fps]` — samples the overlay on an
   interval, writes `fps.csv`, and saves a screenshot plus 15 s of syslog for
   every sample below the dip threshold.
+- `tools/fh6-run-verdict.py <log>` — **read this first after every run.** States
+  PASS / FAIL / UNKNOWN for each open question (pool boot, resolved NOCOPY, the
+  GPU-stall buffer, Reset submission age, HTTP status, frame rate) with the lines
+  that decided it, and exits non-zero if any question is unanswerable — an absent
+  instrument is never a pass. Copies live in Madeira `tools/local/`, where their
+  regression checks are (`tests/host/check-run-verdict.py`,
+  `check-window-draws.py`, `check-gpu-spike-split.py`, `check-cbmeta-table.py`).
 
 ## Verify a run in five log lines
 
