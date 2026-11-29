@@ -3,27 +3,36 @@
 Forza Horizon 6's FEX environment and Madeira's iOS FEX module, packaged as a
 `.wcp` component for Madeira.
 
+> **Current state: [`docs/CURRENT-STATE.md`](docs/CURRENT-STATE.md).** The game
+> boots and plays at the 60 fps cap with [release `FH6-iOS-2.0`](https://github.com/TimmyTurner51/fh6-fex-ios/releases/tag/FH6-iOS-2.0)
+> — four packages plus two configs. If it does not boot, read
+> `exe-window-mb` first: it must be `256`. Every release before 2.0 crashed on
+> or stalled after a 192 MB executable window, and no FEX version could fix
+> that (campaign doc §9.47).
+
 This is the iOS counterpart of [TimmyTurner51/fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex). That repository's DLL is built for Android/Linux and cannot run inside Madeira: Madeira's FEX is a Windows PE built with an iOS host layer (`FEX_IOS_HOST_BUILD`), using Madeira's JIT pool, allocator and `TPIDR` TEB transition.
 
 ## Install (Madeira)
 
 1. Install Madeira (the `ios` branch build with `.wcp` component support) from [TimmyTurner51/Madeira](https://github.com/TimmyTurner51/Madeira).
-2. Put `dist/<version>-fex.wcp` somewhere the Madeira app can reach, for example its Documents folder through the Files app, or AirDrop it and choose Madeira. `dist/FH6-iOS-1.8-builtin.wcp` is a second, independent component (a `Wine-Builtin`: an `ntdll.dll` with the x64 inline fastpaths, installed ahead of the app bundle on the loader's DLL path) — import it the same way and leave it enabled; disabling it restores the bundle's copy.
+2. Import the four packages of the current stack (`docs/CURRENT-STATE.md`): `ml1341-smccrc-fex.wcp` (`FEXCore`), `FH6-iOS-1.9-builtin.wcp` (`Wine-Builtin`), `ml336-irmix-native.wcp` (`UnixHalf`) and `Madeira-D3D12-v1-pe.wcp` (`Wine`). The component **type** decides where each one installs, so import each with the right type; a `.wcp` whose type is wrong installs into the wrong DLL folder and looks like "it does not boot".
 3. In Madeira: **Settings › Runtimes › Windows components (.wcp)**. Import the `.wcp` (or use **Import DLL or folder** and pick `bin/libarm64ecfex.dll`, then **FEX module**).
 4. Leave it **Enabled** while playing Forza Horizon 6. It applies at the start of the next Windows session.
 5. Launch the game and collect **Documents/madeira-log.txt** from Madeira's folder if it fails. The line starting with `[wcp]` says whether the links and environment were applied.
 
 The package sets the FEX and Wine variables the game needs for every game while it is enabled. Disable it when playing something else, or copy the variables into that game's own environment.
 
-## Status (2026-11-27)
+## Status (2026-11-28)
 
-Tested on iPhone 17 Pro (iOS 27) with Forza Horizon 6 installed through Steam. The game launches, world load completes, and live 3D driving is verified — full motion, 3D shading, working car physics at `fps_cap=60`, with the garage and menus rendering. The run logs and per-block trace (`madeira.log`, `fh6-x86leaves.txt`) are the basis for everything below.
+Tested on iPhone 17 Pro (iOS 27) with Forza Horizon 6 installed through Steam. **The dock launches, Start Game is accepted, world load completes, and live 3D driving is verified** at `fps_cap=60`. The run logs and per-block trace (`madeira.log`, `fh6-x86leaves.txt`) are the basis for everything below.
 
-Verified on-device this session (campaign doc §9.26–§9.28, iPhone 17 Pro):
+Verified on-device, most recent first:
+
+- **Boot** (`2026-11-28`, campaign doc §9.47): the `0x70453ee737` `NOEXEC` crash and the "L1-miss storm at `0x707…`" stall behind it were the same thing — the executable window ended at `0x14c000000`, the JIT pool owned the band above it, and the protection's 16 MB RWX arena hunt walked out of `rel32` range. `exe-window-mb = 256` in the game's own config is the fix; the window is released in full when the image claims its base, so it costs no address space. A backtrack across `FH6-iOS-1.0`, `1.5`, `1.7`, `ml1338` and `ml1341` reproduced both failure modes with every FEX, which is how the FEX-version hypothesis was retired.
 
 - **Frame rate**: **53–60 FPS sustained in-world, at the game's `fps_cap=60`** (59.6–60.2 fps steady-state windows, GPU 2.4–12.5 ms per frame; the heaviest views reach 75 % GPU busy). One config line did it: `env.FEX_DYNAMICL1CACHE = 1` (the dynamic FEX dispatch L1, made safe by the LookupCache recommit fix already in the runtime pin). See §9.28 for the before/after A/B (15.1–22.6 fps → 53–60.2). The 122 ms/frame D3D12 worker CPU cost is also gone (the replay is 2–7 ms with same-state draw argument-table re-use). The full recommended config is [`docs/fh6-madeira.cfg`](docs/fh6-madeira.cfg) (requires the runtime pin below — the LookupCache recommit fix).
 - **The `[l1-miss]` storm / "0 fps" stall** (`dist/ml1341-smccrc-fex.wcp`, campaign doc §9.30): a duplicated `sub` in the SMC CRC guard made the "guest bytes unchanged" compare unreachable, so every entry to a hot block re-invalidated it and ran a CRC32 over the guest bytes on the one path that bypasses both L1 and L2. Measured 7.6–9.2M L1 misses/s with 99.9999% on that path, one core at 3.2 GHz and the GPU idle (nothing presented for minutes); after the fix 47–91K misses/s, `crc=0`, and 60.0 Hz with presents advancing. Also retires the objection to `FEX_SMCCHECKS=full` (see Environment).
-- **Settings menu**: the `fh6.exe+0x3600130` access violation is **not** cleared. It was reproduced three times on 2026-11-27 (`addr=0x10`, `rip` = base + `0x3600130`), including inside the SMC-CRC storm windows described above, so the earlier "cleared with the runtime line" claim in this section was withdrawn (Madeira campaign doc §9.29). Its register dumps are unreliable at fault time (`x18=0`, and the two dumps disagree), so the open question is which entry path runs guest code with no FEX state — not the object's type. **Not yet re-tested after `ml1341`**, which is the next run to do.
+- **Settings menu**: the `fh6.exe+0x3600130` access violation is **not** cleared. It was reproduced three times on 2026-11-27 (`addr=0x10`, `rip` = base + `0x3600130`), including inside the SMC-CRC storm windows described above, so the earlier "cleared with the runtime line" claim in this section was withdrawn (Madeira campaign doc §9.29). Its register dumps are unreliable at fault time (`x18=0`, and the two dumps disagree), so the open question is which entry path runs guest code with no FEX state — not the object's type. **Still unreproduced on the current stack**: the 2026-11-28 boot run was user-driven and never opened Settings. It is the first thing to test on the next run.
 - **X64 inline fastpaths** (`dist/FH6-iOS-1.8-builtin.wcp`, campaign doc §9.29): critical sections, TLS, SRW acquires **and releases**, and small `memcpy`/`memset` now retire inside the x64 JIT instead of paying the ARM64EC thunk per call. Steady-state x64→EC transitions fall from 0.5–3.5 M/s (with 300 K+/s SRW-release bursts in every streaming load) to **2–3 K/s flat**; contended CS wait collapses 184–592 ms/s → 7–19 ms/s. The SRW releases needed a lock-word protocol change (shared-waiter marker, `wine@9010a820`) so a release can skip its native wake when nobody is parked — verified against deadlocks on-device (zero lock errors, waiter census unchanged from baseline).
 - **Online**: Xbox Live / Horizon Life verified end-to-end — XSTS auth, user presence, achievements and `gameservices.fh6.forzamotorsport.net` traffic, PlayFab polling.
 - **The 0.2 FPS world regression** (GPU 4–5.4 s per frame) is root-caused and fixed; it lived in the runtime line (`TimmyTurner51/wine` `fh6-ios` = the ml1317 import-thunk hotpatch reverted plus the in-tree pool/loop-guard/canary work, `wine@201f3eff`, `FEX@63fe537b`), not in the swap config. See §9.27 for the A/B that separates the two.

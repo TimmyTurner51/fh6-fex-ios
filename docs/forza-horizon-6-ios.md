@@ -4119,3 +4119,78 @@ build/wineserver/fd_ios.c`, wineserver and IPA rebuilt and reinstalled).
 **Lesson for this file:** the doorbell's bell-word and its wake are not redundant
 signals. Any future attempt to cut the 45k rings/s must start from the wake path's
 consumer (what the service loop does per pass), not from the producer's dedupe.
+
+### 9.47 RESOLVED: the boot crash was the executable window, not FEX (2026-11-28 on-device)
+
+§9.35 filed `NOEXEC` at `0x70453ee737` as an open exception. It is now closed,
+and nothing in FEX or Wine was involved.
+
+**The backtrack matrix first.** Five releases, one variable (the `FEXCore`
+component), everything else held at `FH6-iOS-1.9` + `ml336-irmix` +
+`Madeira-D3D12-v1`:
+
+| FEX | outcome |
+|---|---|
+| `FH6-iOS-1.0` | `NOEXEC` at `0x70453ee737` |
+| `FH6-iOS-1.5` | survived the trampoline, then an L1-miss storm at `hottest_rip≈0x7071310020`, GPU idle |
+| `FH6-iOS-1.7` | same storm at `0x7076320020` |
+| `ml1338-compilstorm` | same storm at 10.9 M misses/s |
+| `ml1341-smccrc` | `NOEXEC` at `0x70453ee737` |
+
+Two failure modes, no release reaching the game. The pattern is not a code
+regression: both modes are downstream of *where* the protection's arena landed.
+The storm RIPs are `0x707…`, i.e. outside the image — the same walk-away-from-the-
+image that ends in the wrapped stub. **No FEX version was the differentiator.**
+
+**The mechanism.** The protection requests 16 MB of `PAGE_EXECUTE_READWRITE`
+with a hint at `image_end+16MB = 0x14c400000` and executes a `rel32` jump stub
+out of it, so the arena must be within ±2 GB of `0x140000000`. At
+`exe-window-mb = 192` the window is `[0x140000000,0x14c000000)` and the JIT pool
+occupies the band above it, so every near-image hint is refused. The hunt then
+walks up until its own displacement no longer fits, and the stub faults at
+`0x70453ee737`. This is exactly what `ml1306` guarded when it reserved the slot
+above the image; that guard lived in the base runtime and was lost in the revert
+to stock, which is why every rebuilt release reproduced the crash.
+
+**The fix, one line, no code:**
+
+```
+exe-window-mb = 256      # GameConfigs/f19a86ea48b779e2.cfg
+```
+
+`256` ends the window at `0x150000000`. The window is released in full when the
+fixed-base image claims its base — so it does not cost address space — and the
+pool is placed above `0x150000000` instead:
+`ml977: RX=[0x150000000,0x180000000)`. The band above image end is then
+genuinely free:
+
+```
+ml977: RELEASED the executable window to 0x140000000+0xb400000
+[exec-alloc] NtAllocateVirtualMemory #4 req_addr=0x14c400000 size=0x1001000   <- refused
+[exec-alloc] NtAllocateVirtualMemory #N req_addr=0x14d401000 size=0x1001000   <- granted
+[arena-progress] largest anon RWX alias 0x14d400000+0x1004000
+[set-ctx] ml946 req pc=0x14d400020 ... is_ec(frame.pc)=0
+```
+
+Note the first hint is *still* refused: a host `malloc` lands at `0x14c400000`
+after the release. That is the point of the fix — with 76 MB free the hunt steps
+over one squatter instead of leaving the image entirely. With 192 MB there was
+nothing to step into.
+
+**Result, same five-package stack as the backtrack:** `0` `NOEXEC`, `0`
+unhandled execute faults, fixed-map refusals `15` (the 192 MB runs logged
+thousands), Start Game accepted, live 3D gameplay. Perf: 12 consecutive 5 s
+windows at 50–60 fps, 16.7 ms frames, GPU 2.7–6.7 ms, L1 misses ~56 K/s — not
+the storm. Remaining dips are the texture-heap hitch of §9.32, not the
+translation storm of §9.30.
+
+**Why this was recoverable at all:** the crash is a *mapping geometry* property
+of the runtime, so it belongs in the per-game config, not in FEX. Any future
+"it will not boot after a rebuild" report should read `exe-window-mb` before
+bisecting components.
+
+**Cleanup shipped with it:** the 1.0–1.9 releases were partial (only the changed
+package was attached, and two components the stack needs existed only in a
+git-ignored `dist/`). `FH6-iOS-2.0` carries the complete four-package stack,
+`docs/CURRENT-STATE.md` states the install and the load-bearing keys, and
+`docs/README.md` indexes the log and the naming scheme.
