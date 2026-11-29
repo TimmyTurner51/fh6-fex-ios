@@ -47,3 +47,53 @@ a mirror for anyone building from a plain 2607 checkout. More patches land
 here when a fix is found the 2607 base lacks: name them
 `NNNN-short-description.patch`, rebase on the pin, apply after
 Madeira's `build/fex-patches/apply.sh`, and document them here.
+
+## 0002: retain pooled stubs across a code-buffer rollover (A/B, off by default)
+
+Applies **after** 0001, on the same `f199ce479` pin:
+
+```sh
+git apply 0001-fh6-live-code-buffers-stub-pools-smc-trampolines.patch
+git apply 0002-retain-pooled-stubs-across-rollover.patch
+```
+
+**Why.** Doc 9.61: a rollover does not clear the old map, it *abandons* it — the new
+generation's `CodeBuffer` constructs a brand-new empty `GuestToHostMap`, and
+`ChangeGuestToHostMapping` only repoints `Shared`. So every translation dies with the
+generation, including pooled stubs whose host code sits in arenas that are still mapped
+and only freed in `~GuestToHostMap()`. Doc 9.60 measures compiling as the strongest
+independent predictor of a slow window (partial correlation −0.85…−0.89 with draws held
+fixed), and doc 9.62 sizes the recoverable excess at 20–45 % of all compile work.
+
+**What it does.** `GuestToHostMap::AdoptPooledStubsFrom` moves the slot sets, their
+block entries and *ownership of the arenas* from the outgoing map to the new one.
+Only pooled stubs migrate: `LoadIntoPoolSlot`'s relocation whitelist already proves
+they hold no code-buffer-relative host pointers (named symbol literals, context-scoped
+`NAMED_THUNK_MOVE` thunks, guest-RIP values confined to the block, CRC constants).
+An ordinary block can reference its own code buffer and must not migrate.
+
+Three details are load-bearing and must not be "simplified":
+
+- **Arena ownership moves with the entries.** If it did not, the outgoing map's
+  destructor would `VirtualFree` arenas the new generation is executing from.
+- **`BlockLinks` are not moved.** They are allocated from the outgoing map's PMR arena
+  and would dangle. A pooled stub is an entry point found via the lookup cache, so it
+  needs no inbound links.
+- **The live-arena counter is untouched.** The arenas never stopped being live; only
+  their owner changed.
+
+**It is a switch, not a default.** `FEX_POOL_RETAIN=1` enables it (env blocks in `.wcp`
+packages are inert — set it in the guest container's `madeira.cfg`). Off, the patch is
+inert: the call site is skipped and no new log line is printed, so an unmodified run's
+log is byte-identical to today's.
+
+**The one-run test that falsifies it** (doc 9.61/9.62), all from `fh6-run-verdict.py`:
+`real_compiles` per window falls, the fresh-slot fraction drops below 1.00, the arena
+count stops climbing, and a `[pool-retain] enabled=1 adopted=N` line appears with N > 0.
+`adopted=0` means the migration never fired and the hypothesis was not exercised at all.
+
+**Verified here:** applies cleanly on a fresh `f199ce479` clone after 0001; both touched
+translation units compile with `-fsyntax-only` in *both* configurations
+(`FEX_IOS_HOST=1` and the non-iOS default), so upstream builds are unaffected.
+**Not verified:** no run has executed this code — it is a hypothesis with a falsifiable
+test, not a measured fix.
