@@ -117,3 +117,39 @@ hunt now lands at `0x14d400000` and the displacement fits.
 - `tools/local/fh6-worldload.sh` is not edited. In landscape the FH6 cell and the
   Play button are at physical `(221,500)` and `(280,610)`.
 - Nothing is pushed or released until the run that proves it has been read.
+
+## Measured 2026-11-29: what the D3D12 layer actually costs, and why packages' env is a trap
+
+Three findings from the 2026-11-29 session. All three contradict something this
+repo previously assumed, so they are listed here rather than only in the
+campaign log.
+
+**1. The D3D12 layer is ~4 ms per frame, not ~122 ms.** Over 73 in-world report
+windows with the current stack (`D3D12-v6`, `FEX_DYNAMICL1CACHE=0`):
+`ExecuteCommandLists` **0.35 ms** caller-side, `Present` 0.01 ms, Metal encode
+calls 2.19 ms plus encoder open+end 2.65 ms worker-side, at 235 encoders/frame
+(~12 µs each). Total ≈ **4.2 ms of a 102 ms mean frame (4.1 %)**. Median frame
+was 55.9 ms against a 102.2 ms mean, so the mean is dominated by the tail, and
+the tail is guest code (88.2 %, §9.35) — not submission, not the heap, not
+fences. A 122 ms/frame D3D12 worker would be 30× every encode in the frame; no
+such number exists in this build.
+
+This also contradicts the "texture streaming gates the frame" blocker above: if
+texture creation were gating frames, it would appear in the D3D12 layer's own
+timing (`pso+tex+heap+ecl`), which measured **0.63 s of 147.4 s** of hitch time.
+
+**2. `FEX_DYNAMICL1CACHE=1` has two distinct failure modes.** Menus are reached,
+then Wine exits with code 0 during the world load, with a peak L1-miss rate of
+1.86 M/s — not the 10.9 M/s storm recorded on 2026-11-27. `0` remains the only
+verified setting. That is a standing cost: the dynamic L1 table is FEX's own
+cache-growth heuristic, so the working configuration runs a fixed-size L1.
+
+**3. A `.wcp` `environment` block does not reach the process.** The loader prints
+`4 enabled package(s): 4 links, 1 failed, 0 environment entries`. Every `FEX_*`
+key in a package's `environment` object is inert; only `madeira.cfg`'s
+`env.FEX_*` lines take effect. This was found by shipping `FEX_L1SHAPE=1` in a
+package and watching the instrument stay silent through a whole in-world run
+until the key was put in `madeira.cfg` directly. **Re-importing a package cannot
+change a setting** — change `madeira.cfg`. Any earlier result attributed to a
+package's environment block should be re-checked against what `madeira.cfg`
+actually said at the time. The `1 failed` link is still open.
