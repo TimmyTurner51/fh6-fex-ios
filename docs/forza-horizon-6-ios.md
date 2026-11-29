@@ -4391,3 +4391,65 @@ bus at the unlock screen, which needs a physical passcode entry before any on-de
 work can resume.
 
 Upstream: `willfaust/Madeira#639` (pool exhaustion names its top consumers).
+
+### 9.51 CORRECTION: D3D12 is ~16-22 ms/frame, not 4.2 — the frame is CPU-bound with the GPU idle 75% (2026-11-29)
+
+§9.50 said the pool was the binding constraint for *booting*. It is not the FPS
+constraint, and §9.38's D3D12 number was too low by 4x. Both come from the run that
+reached the world (`l1off`, 77 windows), which is the only session whose frame
+numbers are trustworthy — §9.38 measured on a 102 ms mean frame that included load
+hitches.
+
+```
+ml1108 5.1s: presents=53 (10.3 fps) gpu_busy=1309ms (25% of wall)
+             cpu_blocked_in_retire=2ms (0%) per-frame: gpu 24.7ms wait 0.0ms
+encode split:  Metal encode 3.07 ms (243 calls @ 12.6 us), encoder open+end 2.99 ms (235 encoders)
+replay split:  draw 4.99 ms (2464 draws), dispatch 0.89, copy 0.58, indirect 0.08, batch open 0.09
+ml1120 async:  worker busy 12.29 ms (15.3 jobs), list Reset waits 9.47 ms (3.5)
+ml1140 frames 53: p50 43.7ms p99 2377.5ms | >20ms 53, >33ms 38, >50ms 19
+```
+
+| component | ms/frame | in §9.38? |
+| --- | --- | --- |
+| Metal encode calls | 3.07 | yes |
+| encoder open+end | 2.99 | yes |
+| replay: draw (2464) | 4.99 | **no** |
+| replay: dispatch/copy/indirect/batch | 1.64 | **no** |
+| **list Reset waits (blocking)** | **9.47** | **no** |
+| total | **~22** | said 4.2 |
+
+`wait 0.0ms`, `cpu_blocked_in_retire 0%`, and `gpu_busy 25% of wall` mean the game
+never blocks on the GPU and the GPU is idle three quarters of the time. The frame
+is CPU-bound and D3D12 is a large part of it.
+
+**The headline stall: `list Reset waits` 7-11 ms every frame**, flat across the
+whole run (9.58, 8.82, 8.10, 9.20, 10.86, 10.72, 9.63, 8.92, 9.42, 7.10) — no
+trend, so structural rather than warm-up or leak. Cause, from the list struct:
+
+```c
+volatile LONG inflight;   /* ml1120: submission-worker jobs still holding this list; Reset waits for 0 */
+```
+
+The caller's `Reset` blocks until the submission worker finishes replaying that
+list's previous contents. **The worker is not saturated** — 15.3 jobs at 0.8 ms is
+12.29 ms of a 43-55 ms frame. So this is a buffering-depth problem (the caller is
+forced to reuse an in-flight list), not a throughput problem. That distinction
+decides the fix: more list backing / deeper buffering, *not* a faster worker.
+`async-present-ahead` (default 1, max 3) is **not** the lever — the constraint is
+per-list `inflight`, not the present count.
+
+**Secondary, and the fastest real win:** 2464 draws and 235 Metal encoders per
+frame. Batching already works (3223 chains in 236 calls = 13.7/call, only 7 lost to
+`arena full`), so the cost is encoder count itself: 235 open/end pairs at 12.6 us =
+3 ms. Cutting encoders and draws attacks ~8 ms of the 22.
+
+**Where the FPS work goes from here.** Not to the image pool (§9.50 — that gates
+booting, and FEX code buffers live in their own 278 MB region C, so freeing image
+copies does not speed up FEX). The two live targets are:
+
+1. the 9.47 ms/frame `Reset` stall (buffering depth), and
+2. encoder and draw count (~8 ms).
+
+Both are measurable from the `[perf] ml1119/ml1120/encode-split/replay-split` lines
+with no device attached, so a change can be evaluated against this table before
+spending a boot.
