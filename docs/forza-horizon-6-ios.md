@@ -4201,3 +4201,55 @@ package was attached, and two components the stack needs existed only in a
 git-ignored `dist/`). `FH6-iOS-2.0` carries the complete four-package stack,
 `docs/CURRENT-STATE.md` states the install and the load-bearing keys, and
 `docs/README.md` indexes the log and the naming scheme.
+
+### 9.48 The world load is reached, and then texture streaming stalls it (2026-11-28 on-device)
+
+Two facts, measured, that reset the priorities in §9.32 and §9.47.
+
+**(1) The real memory ceiling is 6.0 GB, and the game is told 16 GB.**
+
+```
+ml993: memorystatus_control(GET_MEMLIMIT_PROPERTIES) unavailable (errno=1)
+ml992: os_proc_available_memory=6061 MB + phys_footprint=82 MB = 6144 MB
+       (hw.memsize says 11722 MB)
+ml992: clamping reported physical memory 11722 MB -> 6144 MB
+```
+
+`totalphys = 16384` reports 16 GB to the guest while the process is killed at
+6144 MB. Run 8 died at `phys 5882 MB` the instant world load created nine 64 MB
+placement heaps (576 MB) in one second — 262 MB under the ceiling, then over it.
+
+Reporting the true number is **not** a viable fix yet: `totalphys = 8192` and
+`totalphys = 0` (clamped to 6144) both stalled at the splash instead, with
+`[promote] ... game presents +0 (STALLED)` while the wineserver link ticked at
+60.0 Hz, every thread at 0% CPU, one run without even creating its game window.
+Two runs, two different hang points, both before the title. `16384` remains the
+only value that reaches the title. The ceiling therefore has to be met by making
+the game *want* fewer bytes, not by reporting fewer.
+
+**(2) The world is reached, and the stall is texture creation, not the GPU.**
+
+With the stack in `CURRENT-STATE.md` the run went dock → Start Game → Local Save
+→ Continue → **main menu over a rendered world → free roam at 60 fps** (60.0 fps,
+16.7 ms, `gpu_ms 10.8`, footprint 2328 MB). Then, while driving:
+
+| t | Metal total | standalone textures | fps | gpu ms/frame |
+|---|---|---|---|---|
+| settled | 2413 MB | 276 (821 MB) | 60.0 | 10.8 |
+| +streaming | 4215 MB | 496 (**2014 MB**) | 49 → 24 → 12 | **2–8** |
+| stalled | 4215 MB | 496 (2014 MB) | 0.9–3 | 352–751 |
+
+The decisive column is `gpu`: it is **2–8 ms** through the whole collapse. The
+GPU is not the bottleneck — frames are simply not being produced. What happens
+in the same window is 1.2 GB of new Metal textures and placement heaps growing
+to 960 MB, i.e. the streaming path creating textures synchronously on the path
+that gates the frame. `gpu 750 ms` only appears at the end, once the queue has
+backed up for another reason.
+
+So §9.32's "557 ms hitch = synchronous texture-heap growth" was the same bug at
+low tide. The fix is the already-listed spare-heap pre-creation plus getting
+texture creation off the present thread — not a GPU-side change, and not a
+`tex-drop-mip` change (`tex-drop-mip = 2` was active for this whole run).
+
+Footprint in the same window: 2328 → 4290 → 4804 → 5286 MB against the 6144 MB
+ceiling. Unaddressed, this run ends the same way run 8 did, about 800 MB later.

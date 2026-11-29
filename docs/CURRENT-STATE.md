@@ -4,12 +4,20 @@
 dock, Start Game is accepted, and the **intro cinematic** renders at a steady
 60 fps (300 frames, `worst 17.0 ms`, 0 `NOEXEC`).*
 
-**The world load is NOT verified and currently fails**: going through the initial
-setup, the loading screen stalls and the garage is rarely or never reached. An
-earlier version of this file claimed "live 3D world" from the same run; the
-screenshots were the hangar intro, so that claim was withdrawn (2026-11-28
-21:30). Do not add an in-world claim to a release until a garage entry has been
-observed.
+**The world IS reached** (2026-11-28 22:05, campaign doc §9.48): dock → Start
+Game → Local Save → Continue → main menu over a rendered world → **free roam at
+60.0 fps** (16.7 ms, `gpu_ms 10.8`, footprint 2328 MB). It does not stay there:
+texture streaming creates ~1.2 GB of Metal textures while `gpu` per frame stays
+at 2–8 ms, fps collapses 49 → 24 → 12 → 0.9, and footprint climbs 2328 → 5286 MB
+against a **6144 MB** hard ceiling (§9.48). An earlier claim of "live 3D world"
+was withdrawn because its screenshots were the hangar intro; this one was
+observed at the main menu and in free roam.
+
+**The reported memory size is wrong on purpose right now.** The real ceiling is
+6144 MB (`ml992: os_proc_available_memory=6061 MB + phys_footprint=82 MB`), but
+`totalphys = 16384` is what reaches the title — 8192 and 6144 both stall at the
+splash with `game presents +0 (STALLED)`. Do not "fix" that number without
+reading §9.48.
 
 Read this file first. Everything else in `docs/` is history: the campaign log
 (`forza-horizon-6-ios.md`) records how each conclusion was reached, but this
@@ -93,12 +101,12 @@ hunt now lands at `0x14d400000` and the displacement fits.
 - **Settings menu AV** at `fh6.exe+0x3600130`, `x18=0` — guest code running on a
   thread with no FEX state. The object/vtable reasoning is retired; the question
   is which native entry path starts guest code without establishing state.
-- **World load / loading-screen stall** — the current blocker. Unknown whether
-  it is memory, guest CPU, or the loader; see the campaign log and the run
-  tooling below.
-- **557 ms hitch** on heavy view transitions: synchronous texture-heap growth
-  under `heap_lock`. Whether the `MTLDevice` call or `mad_resident` is the cost
-  is undecided.
+- **Texture streaming stalls the frame** — the current blocker. Metal textures
+  grow 821 → 2014 MB while `gpu` per frame stays 2–8 ms, so frames are being
+  gated by creation, not rendering (§9.48). Fix direction: pre-create spare
+  placement heaps and move texture creation off the present path.
+- **6.0 GB hard ceiling** vs `totalphys = 16384` reported. Meet it by wanting
+  fewer bytes; reporting the true 6144 currently stalls the splash (§9.48).
 - **Code-buffer guard pages never arm on iOS** (~1,088 `Failed to mprotect last
   page of code buffer` per session), so an overrun corrupts silently instead of
   faulting.
