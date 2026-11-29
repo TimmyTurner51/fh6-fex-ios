@@ -75,6 +75,15 @@ check("BlockLinks are not migrated",
       "BlockLinks" not in added.replace("BlockLinks are deliberately NOT moved", ""),
       "the added code references BlockLinks, which lives in the source map's PMR arena")
 
+# --- 2b. the SMC stash is not migrated ----------------------------------
+# Stash holds BlockEntries StashBlock() moved out of BlockList on an SMC
+# invalidation. Their HostCode may point into the outgoing code buffer, and the
+# new map starts with an empty Stash, so leaving them behind is what makes them
+# correctly unreachable. Copying Stash would resurrect stale host pointers.
+check("the SMC stash is not migrated",
+      "Stash" not in added,
+      "the added code references Stash; stashed entries can hold outgoing-code-buffer HostCode")
+
 # --- 3. the live-arena counter is untouched -----------------------------
 check("the live-arena counter is not adjusted",
       not re.search(r"GetGlobalLivePoolArenas\(\)\s*\.\s*fetch_", added),
