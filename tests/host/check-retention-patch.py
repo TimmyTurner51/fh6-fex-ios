@@ -127,6 +127,16 @@ check("the telemetry is printed only when the switch is on",
 check("the source stops carving adopted arenas",
       "Src.PoolArenaCursor = nullptr" in added, added[-500:])
 
+# --- slot age stays monotonic across the handover -----------------------
+# GetPoolSlot picks the reusable slot as the minimum Seq, so the adopted slots
+# must all be *older* than anything the new map hands out. A reset counter gives
+# a fresh slot Seq 1 while an adopted slot holds Seq 4000: the fresh copy is then
+# read as the oldest and overwritten on its next hit, defeating the two-slot
+# rotation that keeps the newest copy intact.
+check("the slot sequence is carried over, never reset",
+      re.search(r"Src\.PoolSlotSeq\s*>\s*PoolSlotSeq", added) is not None,
+      "without the max() the adopted slots look newer than the new map's slots")
+
 if failures:
     print(f"\n{len(failures)} check(s) failed")
     raise SystemExit(1)
