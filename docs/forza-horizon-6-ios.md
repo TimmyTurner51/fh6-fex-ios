@@ -4179,10 +4179,17 @@ nothing to step into.
 
 **Result, same five-package stack as the backtrack:** `0` `NOEXEC`, `0`
 unhandled execute faults, fixed-map refusals `15` (the 192 MB runs logged
-thousands), Start Game accepted, live 3D gameplay. Perf: 12 consecutive 5 s
-windows at 50–60 fps, 16.7 ms frames, GPU 2.7–6.7 ms, L1 misses ~56 K/s — not
-the storm. Remaining dips are the texture-heap hitch of §9.32, not the
-translation storm of §9.30.
+thousands), Start Game accepted, and the intro cinematic at a steady 60 fps
+(`[perf] ml1140 frames 300: p50 16.7ms p99 16.9ms worst 17.0ms`; L1 misses
+~56 K/s, not the storm).
+
+**What that run does not show, corrected 2026-11-28 21:30.** §9.47 was first
+written claiming "live 3D gameplay". The two screenshots from the run are the
+hangar intro cinematic, so the claim was withdrawn. The **world load is still
+open**: on the same stack the loading screen during initial setup stalls and
+the garage is rarely or never reached. The crash was masking a second problem
+rather than being the whole story, and this section now stops at "boots and
+plays the intro at 60 fps".
 
 **Why this was recoverable at all:** the crash is a *mapping geometry* property
 of the runtime, so it belongs in the per-game config, not in FEX. Any future

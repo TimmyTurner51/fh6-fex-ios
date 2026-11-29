@@ -3,12 +3,14 @@
 Forza Horizon 6's FEX environment and Madeira's iOS FEX module, packaged as a
 `.wcp` component for Madeira.
 
-> **Current state: [`docs/CURRENT-STATE.md`](docs/CURRENT-STATE.md).** The game
-> boots and plays at the 60 fps cap with [release `FH6-iOS-2.0`](https://github.com/TimmyTurner51/fh6-fex-ios/releases/tag/FH6-iOS-2.0)
-> — four packages plus two configs. If it does not boot, read
+> **Current state: [`docs/CURRENT-STATE.md`](docs/CURRENT-STATE.md).** With
+> [release `FH6-iOS-2.0`](https://github.com/TimmyTurner51/fh6-fex-ios/releases/tag/FH6-iOS-2.0)
+> (four packages plus two configs) the game **boots** — dock, Start Game, intro
+> cinematic at 60 fps, 0 `NOEXEC`. It does **not** yet reach the world: the
+> loading screen during initial setup stalls. If it does not boot at all, read
 > `exe-window-mb` first: it must be `256`. Every release before 2.0 crashed on
-> or stalled after a 192 MB executable window, and no FEX version could fix
-> that (campaign doc §9.47).
+> a 192 MB executable window, and no FEX version could fix that (campaign doc
+> §9.47).
 
 This is the iOS counterpart of [TimmyTurner51/fh6-wine-fex](https://github.com/TimmyTurner51/fh6-wine-fex). That repository's DLL is built for Android/Linux and cannot run inside Madeira: Madeira's FEX is a Windows PE built with an iOS host layer (`FEX_IOS_HOST_BUILD`), using Madeira's JIT pool, allocator and `TPIDR` TEB transition.
 
@@ -24,7 +26,13 @@ The package sets the FEX and Wine variables the game needs for every game while 
 
 ## Status (2026-11-28)
 
-Tested on iPhone 17 Pro (iOS 27) with Forza Horizon 6 installed through Steam. **The dock launches, Start Game is accepted, world load completes, and live 3D driving is verified** at `fps_cap=60`. The run logs and per-block trace (`madeira.log`, `fh6-x86leaves.txt`) are the basis for everything below.
+Tested on iPhone 17 Pro (iOS 27) with Forza Horizon 6 installed through Steam.
+**Current limit: the game boots and the intro cinematic runs at 60 fps, but the
+world load stalls**, so the garage and driving are not reachable. Claims in the
+sub-sections below describe earlier runs on earlier stacks and are dated; the
+authoritative summary is [`docs/CURRENT-STATE.md`](docs/CURRENT-STATE.md). The
+per-block trace (`fh6-x86leaves.txt`) and the run logs are the basis for
+everything here.
 
 Verified on-device, most recent first:
 

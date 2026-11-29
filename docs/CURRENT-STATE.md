@@ -1,7 +1,15 @@
 # Current state
 
 *Last verified on device: 2026-11-28 21:12 — Forza Horizon 6 boots from the
-dock through Start Game into the live 3D world and holds the 60 fps cap.*
+dock, Start Game is accepted, and the **intro cinematic** renders at a steady
+60 fps (300 frames, `worst 17.0 ms`, 0 `NOEXEC`).*
+
+**The world load is NOT verified and currently fails**: going through the initial
+setup, the loading screen stalls and the garage is rarely or never reached. An
+earlier version of this file claimed "live 3D world" from the same run; the
+screenshots were the hangar intro, so that claim was withdrawn (2026-11-28
+21:30). Do not add an in-world claim to a release until a garage entry has been
+observed.
 
 Read this file first. Everything else in `docs/` is history: the campaign log
 (`forza-horizon-6-ios.md`) records how each conclusion was reached, but this
@@ -56,6 +64,18 @@ the fixed-base image claims its base, the JIT pool is placed above
 `0x150000000`, and the ~76 MB above image end stays genuinely free. The arena
 hunt now lands at `0x14d400000` and the displacement fits.
 
+## Run tooling (offline, no device)
+
+- `tools/analyze-run.py <log>` — boot geometry, phase-split fps (boot / steady /
+  teardown), and every steady-state window below cap attributed to a storm, a
+  compile rate, GPU-bound, CPU wait, or `unattributed`. Exit code 0 = healthy.
+- `tools/overlay-read.py` — parses `iosdev see` OCR of the game's perf overlay
+  into `fps,ms,gpu_pct,gpu_ms`. Use it while a session runs: AFC and log pulls
+  block once the game is presenting, the overlay does not.
+- `tools/live-monitor.sh <dir> [interval] [dip-fps]` — samples the overlay on an
+  interval, writes `fps.csv`, and saves a screenshot plus 15 s of syslog for
+  every sample below the dip threshold.
+
 ## Verify a run in five log lines
 
 1. `ml977: RELEASED the executable window to 0x140000000+0xb400000` — the
@@ -73,6 +93,9 @@ hunt now lands at `0x14d400000` and the displacement fits.
 - **Settings menu AV** at `fh6.exe+0x3600130`, `x18=0` — guest code running on a
   thread with no FEX state. The object/vtable reasoning is retired; the question
   is which native entry path starts guest code without establishing state.
+- **World load / loading-screen stall** — the current blocker. Unknown whether
+  it is memory, guest CPU, or the loader; see the campaign log and the run
+  tooling below.
 - **557 ms hitch** on heavy view transitions: synchronous texture-heap growth
   under `heap_lock`. Whether the `MTLDevice` call or `mad_resident` is the cost
   is undecided.
