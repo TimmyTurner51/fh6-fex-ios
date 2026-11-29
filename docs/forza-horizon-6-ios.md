@@ -4453,3 +4453,24 @@ copies does not speed up FEX). The two live targets are:
 Both are measurable from the `[perf] ml1119/ml1120/encode-split/replay-split` lines
 with no device attached, so a change can be evaluated against this table before
 spending a boot.
+
+**Refinement, after computing the median instead of one window.** The block above
+is the heaviest window in that run. Across all 73 windows:
+
+```
+D3D12 layer CPU per frame (median of 73 windows): 18.9 ms
+  encode+open/end   4.8   replay   8.5   reset waits   5.5   (worker busy 10.4)
+  1567 draws, 3.4 reset waits, 15.1 worker jobs
+  GPU busy median 19% of wall -> CPU-bound
+```
+
+So over the run the largest single component is **replay at 8.5 ms**, with reset
+waits at 5.5 — the 9.47 ms reset figure belongs to the heavy window, not the norm.
+Both are real; the actionable target depends on which frame is being fixed (a
+typical frame: replay; a hitch frame: reset waits).
+
+This is now produced automatically by `tools/local/fh6-hitch-summary.py` rather
+than hand-derived, with `tests/host/check-hitch-layer-cost.py` pinning that the
+reported total contains all four components — mutation-tested by reverting the
+tool to encode-only, which fails 3 checks. That check exists specifically because
+the encode-only view is what produced 9.38's 4.2 ms.
