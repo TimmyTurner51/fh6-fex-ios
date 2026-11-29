@@ -4326,3 +4326,68 @@ load failed and `[pool-capacity]` said how much was free, but nothing named what
 filters it, which is why this breakdown could not be computed from the capture.
 The exhaustion path now dumps cumulative pool bytes per module (top 8). Build:
 ntdll-unix 41/41; host checks 296 passed, 2 pre-existing environmental failures.
+
+### 9.50 The pool is at 96-100% in EVERY session, and the config path is the guest container (2026-11-29)
+
+Two results, both computed offline from logs already captured — no device needed.
+
+**1. Pool attribution (§9.49's open question, answered.)** The
+`[jit-pool] image … used=X/budget` lines survive `WINEDEBUG=-all`, unlike the
+per-image copy line, so the breakdown §9.49 called uncomputable *is* computable:
+
+| | working run (77 windows) | failing run |
+| --- | --- | --- |
+| named copies | 742 MiB / 138 modules | 712 MiB / 129 modules |
+| final `used` | **765 / 768 MiB = 99.6%** | 736 MiB → refused |
+
+| image | bytes | share |
+| --- | --- | --- |
+| `forzahorizon6.exe` | **180.0 MiB** | 23% |
+| `libxess.dll` (XeSS) | **74.2 MiB** | 9.7% |
+| `shell32.dll` | 56.2 MiB | 7.3% |
+| `steamclient64.dll` | 49.5 MiB | 6.4% |
+| `video64.dll` | 26.4 MiB | 3.4% |
+| `amd_fidelityfx_upscaler_dx12.dll` (FSR) | 21.3 MiB | 2.8% |
+
+Top six = **407 MiB, 53% of the pool.**
+
+**The successful session had 3 MiB spare.** That is the whole story of "sometimes
+it boots": the two runs differ by a ~26 MiB swing in which images win the load
+race. It also means:
+
+- `COMCTL32.345` (§9.49) is the *symptom* of the last loader losing the race, not
+  an independent bug.
+- **FH6 loads both upscalers** (XeSS 74 + FSR 21 = 95 MiB). FSR loaded in the
+  working run and not in the failing one, so **FPS results are not comparable
+  between runs unless the loaded upscaler is recorded.** Any hitch measurement
+  without that context is measuring a different configuration.
+- Steam costs **~76 MiB** (`steamclient64` + `video64`) — larger than the entire
+  margin the working run had. A concrete target that is not a runtime change.
+
+**2. The config path (§9.49's "next experiment" was pointing at the wrong file).**
+Madeira runs as a guest inside LiveContainer, so there are two `Documents` trees:
+
+```
+Documents/                                              <- LiveContainer's own; irrelevant
+Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/
+    Documents/madeira.cfg                               <- the one the runtime reads
+    Library/Application Support/GameConfigs/<hash>.cfg  <- per-game lines (MADEIRA_CFG_GAME)
+```
+
+Corroborated two ways: the per-game file under that container returns
+`exe-window-mb = 256`, matching `good.log`'s `[game-cfg]` echo; and the working run
+prints `[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=0`, confirming 0 is what the
+runtime saw (the outer `Documents/madeira.cfg` says 1, which is why editing it
+would have been a no-op).
+
+**So the NOCOPY experiment stands, with the path corrected** — and given the 3 MiB
+margin, skipping the 180 MiB main-exe copy is the highest-value single change
+available. Verify `[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=1` in the log
+before reading any gameplay result.
+
+**Where this stopped:** the device was unreachable at the RSD layer, so
+`pymobiledevice3 diagnostics restart` was issued; it left the device off the USB
+bus at the unlock screen, which needs a physical passcode entry before any on-device
+work can resume.
+
+Upstream: `willfaust/Madeira#639` (pool exhaustion names its top consumers).
