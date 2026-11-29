@@ -101,10 +101,18 @@ hunt now lands at `0x14d400000` and the displacement fits.
 - **Settings menu AV** at `fh6.exe+0x3600130`, `x18=0` — guest code running on a
   thread with no FEX state. The object/vtable reasoning is retired; the question
   is which native entry path starts guest code without establishing state.
-- **Texture streaming stalls the frame** — the current blocker. Metal textures
-  grow 821 → 2014 MB while `gpu` per frame stays 2–8 ms, so frames are being
-  gated by creation, not rendering (§9.48). Fix direction: pre-create spare
-  placement heaps and move texture creation off the present path.
+- **A single command buffer holds the GPU for seconds** — the current smoothness
+  blocker (§9.53/§9.54). The worst frame in the world-reaching run is 4188.1 ms
+  with 4181.8 ms on the GPU and `pso/tex/heap/ecl` at 0.0–0.3 ms, while only 4
+  presents happened in that window. `ml1439` (in `Madeira-D3D12-v7`) now reports
+  how each frame's GPU time is split and names any buffer over 100 ms with its
+  list and command counts, which is what tells one hung submission from broad
+  GPU slowness. Do not answer this with the frame mean: at equal D3D12 load the
+  frame time swings 11–12×, so layer cost does not decide smoothness.
+- **Texture streaming stalls the frame** — RETIRED (§9.53, §9.48): the D3D12
+  layer's `pso+tex+heap+ecl` cost is 0.63 s of 147.4 s of hitch time and the
+  heap measured 0.0 ms on all 704 hitch frames. Texture growth is real but it is
+  not what gates the frame; it gates *booting* (pool exhaustion).
 - **6.0 GB hard ceiling** vs `totalphys = 16384` reported. Meet it by wanting
   fewer bytes; reporting the true 6144 currently stalls the splash (§9.48).
 - **Code-buffer guard pages never arm on iOS** (~1,088 `Failed to mprotect last
@@ -153,3 +161,38 @@ until the key was put in `madeira.cfg` directly. **Re-importing a package cannot
 change a setting** — change `madeira.cfg`. Any earlier result attributed to a
 package's environment block should be re-checked against what `madeira.cfg`
 actually said at the time. The `1 failed` link is still open.
+
+## Measured 2026-11-29 (second session): the layer does not set smoothness
+
+**The D3D12 layer's median cost cannot explain a 60 fps session.** Every D3D12
+figure recorded earlier came from `l1off`, a log with `FEX_DYNAMICL1CACHE=0` and
+a **17.9 fps** median, whose layer median is 18.9 ms — which does not fit in a
+16.7 ms frame at all. Three `FEX_DYNAMICL1CACHE=1` logs report 2.2–4.2 ms, but
+their median window is **32 draws** against 1567, so that difference is
+explained by scene content at least as well as by the flag. It is **not** a
+controlled A/B of `FEX_DYNAMICL1CACHE` and must not be read as one.
+
+**What does hold: at equal D3D12 load, frame time swings 11–12×.** Pairing each
+window's fps with that same window's draw count and binning by doubling draw
+count: `l1off` 2048–4095 draws ran 1.6–19.1 fps over 34 windows (12×), and
+`run8-end` 128–255 draws ran 5.6–60.0 fps over 13 windows (11×). A 200-draw
+frame runs at 60 fps or at 5.6 fps. Over the 704 hitch frames of the
+world-reaching run the layer costs 0.63 s (0.42 %) against 129.9 s (88.2 %) in
+guest code. **Making the layer cheaper cannot smooth this run**; the bad frames
+are stalls.
+
+Consequences, both now implemented rather than planned:
+
+- "Recover ~9.5 ms/frame by giving Reset more backing" is **retired**. The
+  bad frames are not the ones paying that wait, and the wait is 1.0–2.1 ms in
+  every `L1=1` log.
+- `tools/analyze-run.py`'s sibling `fh6-hitch-summary.py` now prints the per-band
+  table with the heaviest band (gameplay) and widest band (outliers) assessed
+  separately — collapsing them names the wrong target in whichever direction the
+  collapse favours. `tests/host/check-hitch-regime.py` pins it.
+
+**Packages are build output, not repo content.** This repo's `.gitignore` lists
+`dist/`, so a `.wcp` is never committed: it is built locally by `tools/make-*.sh`
+and imported by hand. A path like `dist/Madeira-D3D12-v7-pe.wcp` in these docs
+means "build this", not "it is in the tree". The runtime work itself lives in the
+Madeira/`ios` commits, and `dist/SHA256SUMS` is a local record.
