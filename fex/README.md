@@ -72,10 +72,25 @@ they hold no code-buffer-relative host pointers (named symbol literals, context-
 `NAMED_THUNK_MOVE` thunks, guest-RIP values confined to the block, CRC constants).
 An ordinary block can reference its own code buffer and must not migrate.
 
-Three details are load-bearing and must not be "simplified":
+**It is bounded, and 9.68 is why.** The first version adopted the entire live set. On
+device that froze the game: `FEX_POOL_RETAIN=0` presented 6603 frames with zero
+`[jit-pool] EXHAUSTED`, `FEX_POOL_RETAIN=1` presented **10** and spent the image pool
+(`tail CAP: refusing`). An adopted arena is never returned to region C — that is what
+makes it worth keeping — and the image loader carves from the same region. So the patch
+now adopts at most `GetRetainArenaBudget()` arenas (`FEX_POOL_RETAIN_ARENAS`, default
+**16 = 64 MB**), always the *newest* ones, and declines when the budget is spent. The
+arenas it does not adopt stay owned by the source map and its destructor frees them
+exactly as before — the budget costs no new free path, no eviction and no locking.
+
+Five details are load-bearing and must not be "simplified":
 
 - **Arena ownership moves with the entries.** If it did not, the outgoing map's
   destructor would `VirtualFree` arenas the new generation is executing from.
+- **Only the adopted prefix leaves the source** — `erase(begin(), begin() + First)`,
+  never `clear()`. `clear()` is the 9.68 bug: it adopts everything, frees nothing, and
+  region C never gets the space back.
+- **The newest arenas are adopted**, `First = Candidates - Adopt`. A prefix keeps cold
+  code and throws away the hot window.
 - **`BlockLinks` are not moved.** They are allocated from the outgoing map's PMR arena
   and would dangle. A pooled stub is an entry point found via the lookup cache, so it
   needs no inbound links.
@@ -87,13 +102,18 @@ packages are inert — set it in the guest container's `madeira.cfg`). Off, the 
 inert: the call site is skipped and no new log line is printed, so an unmodified run's
 log is byte-identical to today's.
 
-**The one-run test that falsifies it** (doc 9.61/9.62), all from `fh6-run-verdict.py`:
-`real_compiles` per window falls, the fresh-slot fraction drops below 1.00, the arena
-count stops climbing, and a `[pool-retain] enabled=1 adopted=N` line appears with N > 0.
-`adopted=0` means the migration never fired and the hypothesis was not exercised at all.
+**The one-run test that falsifies it** (doc 9.61/9.62, sharpened by 9.68/9.69), all from
+one log: `[pool-retain] enabled=1 adopted=N arenas=A budget=B` with `A <= B` throughout,
+**no** `[jit-pool] EXHAUSTED` lines, `presents` climbing as in 9.67's control arm,
+`real_compiles` per window below the same run at `FEX_POOL_RETAIN=0`, the fresh-slot
+fraction below 1.00, and the arena count no longer climbing. `adopted=0` means the
+migration never fired. `A > B` means the bound is not being enforced. Pool exhaustion
+anyway means 64 MB is still too much for this image set — lower the budget.
 
 **Verified here:** applies cleanly on a fresh `f199ce479` clone after 0001; both touched
 translation units compile with `-fsyntax-only` in *both* configurations
 (`FEX_IOS_HOST=1` and the non-iOS default), so upstream builds are unaffected.
-**Not verified:** no run has executed this code — it is a hypothesis with a falsifiable
-test, not a measured fix.
+`check-retention-patch.py` pins 27 invariants across two modes; the three mutants that
+matter (whole-set adoption, unbounded budget, oldest-first) each fail one named check.
+**Not verified:** no run has executed the bounded code — it is a hypothesis with a
+falsifiable test, not a measured fix.
