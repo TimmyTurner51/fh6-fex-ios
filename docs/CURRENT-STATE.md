@@ -39,6 +39,40 @@ component type decides the install target.
 `Madeira-D3D12-v1-dxil-native.wcp` (`UnixHalf`) stays **disabled**: the
 D3D12 PE path is what this stack was verified with.
 
+### Which type can replace which DLL (measured, not assumed)
+
+`FH6-iOS-1.9` is `Wine-Builtin` because it carries **ntdll**, and ntdll is the
+only PE builtin a `Wine-Builtin` package can replace. `load_ntdll()` builds its
+own path and calls `builtin_override_pe_file()` directly; every other DLL is
+resolved out of `drive_c/windows/<farm>`, so a builtin package for one of them
+is loaded by nobody. On device that looks like: `[builtin-override] using
+.../ntdll.dll` appears twice and the `[builtin-any]` probe count stays at **0**.
+
+For any other system DLL use **`Wine`** with a farm destination. The `[wcp]`
+link pass runs after `WineProcessBridge.m` seeds the prefix from the app bundle,
+so its link wins:
+
+| face | token | resolves to (aarch64 session) |
+|---|---|---|
+| aarch64 | `${aarch64}` | `system32` |
+| **arm64ec** (the game process) | `${sysarm64ec}` | **`sysx64`** |
+
+A DLL built for arm64ec belongs on `${sysarm64ec}`. Staging it on `${aarch64}`
+puts it in `sysaa64`, where nothing looks — that cost a whole session. Since
+`tools/make-wine-wcp.sh` now defaults to `Wine` + `${sysarm64ec}`, and warns
+when `--builtin` is asked for a non-ntdll name, either mistake is hard to make
+twice.
+
+**Hold the package install before the launch.** `state.json` is read when a
+session starts; installing while a launch is already in flight leaves the app on
+the previous list and the new link is never made. Confirm `[wcp] N enabled
+package(s)` went up by one in the same run before drawing any conclusion.
+
+**Then prove the file loaded**, not just that the game boots. Every bundled copy
+has its own `SizeOfImage`, so `[jit-pool] image <base>+<size> (<dll>)` names the
+image in use. For comctl32: `0x160000` aarch64 bundle, `0x180000` arm64ec bundle,
+`0x190000` the TaskDialog build. "It boots" only proves the package is harmless.
+
 Everything else in `dist/` is an experiment. Enabling any other `FEXCore`
 component at the same time is the most common way to reproduce "it does not
 boot" — the component list allows several, and the highest-priority enabled one
