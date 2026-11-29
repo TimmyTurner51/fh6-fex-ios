@@ -224,6 +224,28 @@ check("the slot sequence is carried over, never reset",
       re.search(r"Src\.PoolSlotSeq\s*>\s*PoolSlotSeq", added) is not None,
       "without the max() the adopted slots look newer than the new map's slots")
 
+# --- 9.73: adoption must NOT change the live-arena accounting -----------
+# Every arena is counted once by AddPoolArena(Arena, true) when it is allocated,
+# and once by ~GuestToHostMap() when it is finally freed. Adoption only moves
+# ownership between maps, so the arena is exactly as live afterwards. An
+# increment in the adoption loop would count it twice and make the ArenaCap check
+# in Core.cpp refuse real allocations -- the opposite of the retained set being
+# invisible. This check exists because that mistake was made and caught here.
+check("adoption does not double-count the live-arena gauge",
+      re.search(r"OwnedPoolArenas\.push_back\(Arena\);((?:(?!\n\s*\}).)*)",
+                added, re.S) is not None
+      and "GetGlobalLivePoolArenas().fetch_add" not in
+          re.search(r"OwnedPoolArenas\.push_back\(Arena\);((?:(?!\n\s*\}).)*)",
+                    added, re.S).group(1),
+      "adoption must not re-add an arena the allocator already counted")
+# The bound itself must still come from the env-tunable budget.
+check("the whole budget is still bounded by FEX_POOL_RETAIN_ARENAS",
+      "GetRetainArenaBudget()" in added, "the budget itself disappeared")
+# 9.73: the telemetry must carry the LIVE gauge, not only the session sum.
+check("the telemetry reports the live arena gauge",
+      re.search(r"live=\{\}", added) is not None,
+      "without live= the bound cannot be observed at all (9.73)")
+
 if failures:
     print(f"\n{len(failures)} check(s) failed")
     raise SystemExit(1)

@@ -1,8 +1,8 @@
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 2a2b32c..9b09f3d 100644
+index b2ea65d2c..fdfc36fe9 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -1807,6 +1807,22 @@ void MaybeLogPoolStats(uint64_t RealCompiles) {
+@@ -1842,6 +1842,50 @@ void MaybeLogPoolStats(uint64_t RealCompiles) {
                      SMCStatBatches.load(std::memory_order_relaxed),
                      SMCStatSyncFallback.load(std::memory_order_relaxed),
                      RealCompiles);
@@ -14,7 +14,34 @@ index 2a2b32c..9b09f3d 100644
 +   *
 +   * ml#### 9.68: arenas= and budget= are what make the bounded version readable.
 +   * A run is only healthy if arenas= stays at or below budget= -- the unbounded
-+   * build reported arenas climbing with no ceiling and starved the image loader. */
++   * build reported arenas climbing with no ceiling and starved the image loader.
++   *
++   * ml#### 9.73: arenas= is a SUM over the session (fetch_add, never subtracted),
++   * so it cannot show a ceiling -- it grows with every rollover even when the
++   * bound holds. Measured on device: arenas=872 with budget=16 on a run that
++   * never exhausted its pool and presented 9731 frames, which is what proved the
++   * field was being misread as a gauge. live= is the gauge the bound is actually
++   * about: the global count of pooled arenas currently owned by a live map,
++   * counted once by AddPoolArena's ownership path and decremented once by
++   * ~GuestToHostMap(). A healthy bounded run keeps live= at or below budget=;
++   * arenas= is only useful as how many handovers happened.
++   *
++   * Bounded and unbounded therefore read differently, which is the point:
++   * live= <= budget= means the bound holds; live= climbing past budget= means
++   * the bound is broken and the 9.68 starvation is back. */
++#ifdef FEX_IOS_HOST
++  if (GuestToHostMap::PoolRetainEnabled()) {
++    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} live={} budget={} arenas_mb={}",
++                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
++                      GuestToHostMap::GetRetainedArenas().load(std::memory_order_relaxed),
++                      GuestToHostMap::GetGlobalLivePoolArenas().load(std::memory_order_relaxed),
++                      GuestToHostMap::GetRetainArenaBudget(),
++                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
++  }
++#else
++  /* No GetGlobalLivePoolArenas() on this build, so the line keeps its 9.68 shape
++   * rather than inventing a gauge. A reader must treat a log without live= as
++   * unable to answer the bound question, which is what the verdict tool does. */
 +  if (GuestToHostMap::PoolRetainEnabled()) {
 +    LogMan::Msg::EFmt("[pool-retain] enabled=1 adopted={} arenas={} budget={} arenas_mb={}",
 +                      GuestToHostMap::GetRetainedStubs().load(std::memory_order_relaxed),
@@ -22,11 +49,12 @@ index 2a2b32c..9b09f3d 100644
 +                      GuestToHostMap::GetRetainArenaBudget(),
 +                      GuestToHostMap::GetRetainArenaBudget() * GuestToHostMap::PoolArenaSize / (1024 * 1024));
 +  }
++#endif
  }
  
  uint64_t PoolKey(const uint8_t* Insn, uint64_t Len, uint64_t Target) {
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 7228a71..1a3f771 100644
+index 23f58def4..dd9930de8 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -169,6 +169,53 @@ struct GuestToHostMap {
@@ -83,7 +111,7 @@ index 7228a71..1a3f771 100644
    struct PoolSlotSet {
      std::array<PoolSlot, PoolSlotsPerEntry> Slots {};
      uint8_t Count {};
-@@ -200,6 +247,112 @@ struct GuestToHostMap {
+@@ -200,6 +247,120 @@ struct GuestToHostMap {
      return false;
    }
  
@@ -156,6 +184,14 @@ index 7228a71..1a3f771 100644
 +      PoolArenaBase[N].store(reinterpret_cast<uintptr_t>(Arena), std::memory_order_relaxed);
 +      PoolArenaCount.store(N + 1, std::memory_order_release);
 +      OwnedPoolArenas.push_back(Arena);
++      /* ml#### 9.73: NO GetGlobalLivePoolArenas() change here, deliberately.
++       * Every arena is counted once when AddPoolArena(Arena, true) allocates it
++       * and once by ~GuestToHostMap() when it is finally freed. Adoption only
++       * moves ownership between maps -- the arena is exactly as live afterwards --
++       * so incrementing here would count it twice and make ArenaCap (Core.cpp)
++       * refuse real allocations. check-retention-patch.py pins this. The 9.73
++       * defect was in the TELEMETRY, which printed a cumulative adoption sum
++       * where the live count belongs, so the bound could not be observed. */
 +    }
 +
 +    // 2. Resume carving where the source stopped, so an adopted arena's free
@@ -196,7 +232,7 @@ index 7228a71..1a3f771 100644
    bool AddPoolArena(uint8_t* Base, bool Owned = false) {
      const uint32_t N = PoolArenaCount.load(std::memory_order_relaxed);
      if (N >= MaxPoolArenas) {
-@@ -450,6 +603,25 @@ public:
+@@ -450,6 +611,25 @@ public:
    // This interface requires the previous CodeBuffer to be provided despite not using it. This ensures the shared write lock is still valid.
    void ChangeGuestToHostMapping([[maybe_unused]] CPU::CodeBuffer& Prev, GuestToHostMap& NewMap, const LookupCacheWriteLockToken& lk) {
      ClearThreadLocalCaches(lk);
