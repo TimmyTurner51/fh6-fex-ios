@@ -4474,3 +4474,43 @@ than hand-derived, with `tests/host/check-hitch-layer-cost.py` pinning that the
 reported total contains all four components — mutation-tested by reverting the
 tool to encode-only, which fails 3 checks. That check exists specifically because
 the encode-only view is what produced 9.38's 4.2 ms.
+
+**Per-item replay split — draws by total, barriers per call.** Median over all 73
+windows of the world-reaching run:
+
+| item | ms/frame | calls | µs/call |
+|---|---|---|---|
+| draw | 3.34 | 1567 | 2.13 |
+| barrier | 1.32 | 271 | **4.87** |
+| dispatch | 0.79 | 108 | 7.28 |
+| state | 0.60 | 16401 | **0.037** |
+| copy | 0.47 | 186 | 2.53 |
+| list end | 0.31 | 38 | 8.16 |
+| targets | 0.26 | 198 | 1.31 |
+| **total** | **7.30** | | |
+
+Draws are the largest total by count; barriers, `list end` and dispatch are the
+most expensive per call. Those three (5.4 ms/frame over 417 calls) are **encoder
+turnover** — in `fence-chain=6`, which this run used, a barrier ends an open
+compute/blit encoder or closes an unsynced render pass, and each end joins the
+fence set. Bookkeeping is not the problem: `state` costs 37 ns a call, so a draw is
+~57× a state set.
+
+Batching is already good and is not the lever: `2884 chains sent in 235 calls` per
+frame (12.3 chains/call, none sent alone) with 60 % of state sets deduped
+(`18984 of 31752`). Autopsy counters agree on the shape — 13.8 draws and 15.0
+barriers per command buffer, fence waits on 0.76 of them — so barrier count tracks
+draw count nearly 1:1.
+
+**`ml1436` reports the spread, because the means above can be a lie.** A mean of
+2.13 µs per draw is either every draw paying it (architectural: fewer draws or
+fewer encoder boundaries) or a few draws paying hundreds of µs (a pipeline realise,
+arena flush or fence — a local fix). Opposite fixes, so a second line decides it:
+
+```
+[perf] replay spikes per frame (over 50 us): draw max 812 us 3 of 1567 (0.2%)
+  barrier max 640 us 12 of 271 (4.4%) | all commands over: 20 of 20583 (0.10%)
+```
+
+Packages: `dist/ml1436-spread-pe.wcp` + `dist/ml1436-spread-dxil-native.wcp`.
+Needs `replay-split = 1` in `madeira.cfg` — a `.wcp` environment block is inert.
