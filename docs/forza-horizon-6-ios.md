@@ -4514,3 +4514,36 @@ arena flush or fence — a local fix). Opposite fixes, so a second line decides 
 
 Packages: `dist/ml1436-spread-pe.wcp` + `dist/ml1436-spread-dxil-native.wcp`.
 Needs `replay-split = 1` in `madeira.cfg` — a `.wcp` environment block is inert.
+
+**RETRACTED: the encoder-turnover explanation of the barrier cost.** §9.48 above
+guessed that 4.87 µs per barrier was render-pass churn. The per-frame counters
+already in the log contradict it — **1.0** overlapped render pass closed at a
+barrier per frame, and **0.0** compute encoders kept open. That cannot cost
+1.32 ms across 271 batches.
+
+The census gives the real shape: **1228 barrier entries per frame in 271 batches**,
+with 141 of 158 barrier-caused syncs waiting on *every* pending encoder. So the
+cost is the **sync**, not the pass close. Within that, `uav 384.8` entries are the
+largest class and each ORs a bit per pending encoder — the hot loop — and
+`read->read 212.5` entries can never be a sync point yet still set the sync flag,
+because `f6-rar` (which skips them) is off by default and has never been run.
+
+**`ml1437` measures the Reset wait instead of guessing again.** 5.5 ms median per
+frame is Madeira's own queue latency: the worker is only 27 % busy and a job is
+0.68 ms, so 1.6 ms per wait is ~2.4 jobs of queue depth. Whether the fix is
+drain-inline (game resets immediately after submitting) or more depth (worker
+behind the submit rate) depends on the **age** of the submission at the wait — a
+microsecond age means inline, a frame-sized age means depth:
+
+```
+[perf] ml1437 reset latency per frame: 3.4 waits, submission age 31.20 ms
+  max 88.00 ms, blocked 5.50 ms 18% of age
+```
+
+Packages: `dist/ml1437-resetlat-pe.wcp` + `dist/ml1437-resetlat-dxil-native.wcp`
+(also carries `ml1436`'s spike line). Needs `replay-split = 1` in `madeira.cfg`.
+
+Note the bug that measurement caught in itself: the first version read the blocked
+total *after* clearing it and would have printed a confident `0.00 ms` — the same
+class as the ml1430 window regression. `tests/host/check-reset-latency.py` pins the
+ordering, mutation-tested by moving the clear above the read.
