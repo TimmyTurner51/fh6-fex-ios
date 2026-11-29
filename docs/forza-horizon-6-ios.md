@@ -4253,3 +4253,76 @@ texture creation off the present thread — not a GPU-side change, and not a
 
 Footprint in the same window: 2328 → 4290 → 4804 → 5286 MB against the 6144 MB
 ceiling. Unaddressed, this run ends the same way run 8 did, about 800 MB later.
+
+### 9.49 The "presents=3 then dead" stall is a `COMCTL32.345` abort after JIT-pool exhaustion (2026-11-29)
+
+This is not §9.47's `NOEXEC` boot crash and does not reopen it. §9.47 is the
+protection arena walking away from the image; this is a process that *did* start,
+presented three frames, and then aborted. Same logs, different failure, and until
+now the second one was being explained as an image-window race. It is not.
+
+**Order of events, from the capture:**
+
+```
+[CB_SUMMARY] ... Present #1, Present #2, Present #3      <- exactly the 3 presents
+[jit-pool] EXHAUSTED (image 0x71dcba0000+0xa0000): want=0xa4000
+           bump=0x2dfd8000/0x30000000 tail_resv=0x2000000 freelist=0
+[jit-pool] L"...\sysx64\windows.gaming.input.dll": no JIT-pool copy for executable
+           section .text -- the load fails with STATUS_NO_MEMORY
+wine: Call from 000000017748A724 to unimplemented function COMCTL32.dll.345, aborting
+[std-handles] ... at-terminate peb=0x104af0000
+[srv-kill] kill_thread tid=00f0 pid=00ec violent=1
+[xp] +24.20 cpu=472 (thr 348)   ->   +24.45 cpu=33 (thr 32)
+```
+
+So: pool fills to 736 MB of 768 MB → `windows.gaming.input.dll` (the gamepad API)
+cannot get a pool copy → FH6 takes an error path that calls `COMCTL32.dll.345` →
+Wine **aborts** the process → exit code 1 → 316 threads torn down in 250 ms, and
+*that* is where the image window retires and the orphaned thread faults.
+
+**`COMCTL32.345` is `TaskDialogIndirect`**, and it is missing from the base
+comctl32: `dlls/comctl32/comctl32.spec` has 71 entries and no ordinal 345, while
+`dlls/comctl32_v6/comctl32_v6.spec:65` defines
+`345 stdcall -ordinal TaskDialogIndirect(ptr ptr ptr ptr)`. The game loaded the
+base one, so an error *dialog* — a UI-only API — kills the process.
+
+**Separated from coincidence.** Two candidates were tested and rejected:
+
+- `GraphicsCommandList QueryInterface refused: {5b2662fb-…}` is the last D3D12
+  line before the abort and looks causal. It appears **21 times in the run that
+  reached the world** and 16 times here. Routine noise.
+- The abort appears **once** here and **never** in the working run.
+
+Pool *size* is not the differentiator either: every run allocates the same
+`Allocating 896MB JIT pool`, and only the failing one consumes it (`bump=` is
+absent from the working run).
+
+**What the exhaustion costs, in the order it appears** (`freelist=0` throughout):
+
+| image | want | consequence |
+| --- | --- | --- |
+| `amd_fidelityfx_upscaler_dx12.dll` | 21.8 MB | FH6 loses its FSR upscaler — a performance loss independent of the abort |
+| `mfreadwrite.dll` | 0xa4000 | media stack missing |
+| `windows.gaming.input.dll` | 0xa4000 | no gamepad API → the `COMCTL32.345` path |
+
+**Why the pool is full: it is holding copies of pure-x64 images.**
+`build/ntdll-unix/virtual_ios.c:19146` states that *every* image an x64
+pseudo-process loads is copied into the pool, pure-x64 ones included (GTA V
+carried 454 MiB of such copies). FH6 is x64, so its 184 MB exe plus every DLL is
+copied. `MADEIRA_X64_IMAGE_NOCOPY=1` skips those copies and defaults **off**;
+FH6's config carries `=0` and nothing in this campaign records deciding that.
+
+**Next experiment (needs the device):** set `env.MADEIRA_X64_IMAGE_NOCOPY = 1` in
+`madeira.cfg` — not in a package, whose `environment` block is inert (§9.40) —
+and change nothing else. Success, in order: no `[jit-pool] EXHAUSTED` lines; both
+`windows.gaming.input.dll` and `amd_fidelityfx_upscaler_dx12.dll` load; the game
+passes `Start Game` into the world. If it boots but faults on self-modifying
+code, NOCOPY is wrong for FH6 and the pool must be raised instead — either
+outcome is decisive.
+
+**Instrumentation added (ml1435, `eb777f81`).** `[jit-pool] EXHAUSTED` said which
+load failed and `[pool-capacity]` said how much was free, but nothing named what
+*had* filled the pool — the copy line is `ERR(...)`-level and `WINEDEBUG=-all`
+filters it, which is why this breakdown could not be computed from the capture.
+The exhaustion path now dumps cumulative pool bytes per module (top 8). Build:
+ntdll-unix 41/41; host checks 296 passed, 2 pre-existing environmental failures.
