@@ -1,23 +1,44 @@
 # Current state
 
-*Last verified on device: 2026-11-28 21:12 — Forza Horizon 6 boots from the
-dock, Start Game is accepted, and the **intro cinematic** renders at a steady
-60 fps (300 frames, `worst 17.0 ms`, 0 `NOEXEC`).*
+*Last verified on device: 2026-11-29 20:18 — the memory entitlement is
+**granted**, and the app advertises a **6144 MB** budget. The install below is
+the one measured on device; it supersedes the 2026-11-28 stack.*
+
+**The memory ceiling is real and already lifted.** The installed Madeira carries
+`com.apple.developer.kernel.increased-memory-limit`, and the running process
+proves it:
+
+```
+[OK]   increased-memory-limit: true
+[device] address-map=[0x10239c000,0x8000000000) 512GB increased-memory=1
+[wmt] ml1075 video budget now 4096 MB (base 4096, footprint 145 of 6144 MB, ...)
+```
+
+So 6144 MB is not a leftover of `totalphys = 16384`; it is the entitlement at
+work. Re-signing is **not** outstanding work, and a test build signed with a
+plain wildcard profile (which showed only ~3374 MB) should not be used to judge
+this install.
+
+**Every run still peaks at ~5941–6059 of 6144 MB.** The wall is genuine usage,
+not a missing entitlement. Levers recorded but not yet re-tested against the
+confirmed entitlement: `default-buffer-swap=0` (measured 60 fps but 5.95 GB) and
+`MADEIRA_SWAP_HEAT=2` (holds re-read sizes resident).
 
 **The world IS reached** (2026-11-28 22:05, campaign doc §9.48): dock → Start
 Game → Local Save → Continue → main menu over a rendered world → **free roam at
 60.0 fps** (16.7 ms, `gpu_ms 10.8`, footprint 2328 MB). It does not stay there:
 texture streaming creates ~1.2 GB of Metal textures while `gpu` per frame stays
 at 2–8 ms, fps collapses 49 → 24 → 12 → 0.9, and footprint climbs 2328 → 5286 MB
-against a **6144 MB** hard ceiling (§9.48). An earlier claim of "live 3D world"
-was withdrawn because its screenshots were the hangar intro; this one was
-observed at the main menu and in free roam.
+against the **6144 MB** ceiling (§9.48). An earlier claim of "live 3D world" was
+withdrawn because its screenshots were the hangar intro; this one was observed
+at the main menu and in free roam.
 
-**The reported memory size is wrong on purpose right now.** The real ceiling is
-6144 MB (`ml992: os_proc_available_memory=6061 MB + phys_footprint=82 MB`), but
-`totalphys = 16384` is what reaches the title — 8192 and 6144 both stall at the
-splash with `game presents +0 (STALLED)`. Do not "fix" that number without
-reading §9.48.
+**Read the launch outcome, not `presents=0`.** A session can be healthy-cold or
+permanently hung, and the pair that separates them is measured (2026-11-29,
+campaign doc §22): `max STALLED` 10.0 s with 20–25 `ml1108` perf windows is a
+normal start; `STALLED` 990 s with **zero** perf windows is a hang that waiting
+cannot clear — kill LiveContainer and relaunch. `dev-run-fh6.sh` now does that
+automatically (one retry, then abort).
 
 Read this file first. Everything else in `docs/` is history: the campaign log
 (`forza-horizon-6-ios.md`) records how each conclusion was reached, but this
@@ -25,19 +46,30 @@ file is the only list of what to install and which keys are load-bearing.
 
 ## Install this stack
 
-All four are imported into Madeira's app `Documents/Import` (inside
-LiveContainer), then enabled in Madeira's component list. Types matter — the
-component type decides the install target.
+Measured from the device's own `Components/state.json` on 2026-11-29 (8 enabled).
+All are imported into Madeira's app `Documents/Import` (inside LiveContainer),
+then enabled in Madeira's component list. Types matter — the component type
+decides the install target.
 
 | # | component | package | type | sha256 (first 16) |
 |---|---|---|---|---|
-| 1 | `ml1341-smccrc` | `ml1341-smccrc-fex.wcp` | `FEXCore` | `e6630508474f44d0` |
-| 2 | `FH6-iOS-1.9` | `FH6-iOS-1.9-builtin.wcp` | `Wine-Builtin` | `f5c32a6b0c3cf16f` |
-| 3 | `ml336-irmix` | `ml336-irmix-native.wcp` | `UnixHalf` | see release |
-| 4 | `Madeira-D3D12-v1` | `Madeira-D3D12-v1-pe.wcp` | `Wine` | see release |
+| 1 | `ml1431c-l1miss-window` | `ml1431c-l1miss-window-fex.wcp` | `FEXCore` | `915029474eed90e0` |
+| 2 | `FH6-iOS-1.9` | `FH6-iOS-1.9-k32bare-pe.wcp` | `Wine-Builtin` | `4ced97ff8e0c0c9d` |
+| 3 | `FH6-iOS-1.18-comctl32td-stripped` | `FH6-iOS-1.18-comctl32td-stripped-builtin.wcp` | `Wine-Builtin` | `c5699bf16a94fa45` |
+| 4 | `FH6-iOS-1.24-comctl32td-ec-sysfarm` | `FH6-iOS-1.24-comctl32td-ec-sysfarm.wcp` | `Wine` | `a791bd2c4ac9f7a3` |
+| 5 | `FH6-iOS-1.26-ucrtbase-strnicmp` | `FH6-iOS-1.26-ucrtbase-strnicmp-pe.wcp` | `Wine` | `39c271c914639922` |
+| 6 | `FH6-1.27-no-skip-draws` | `FH6-1.27-no-skip-draws-pe.wcp` | `Wine` | `2498ff5cd5e379a7` |
+| 7 | `ml1438-httpsum` | `ml1438-httpsum-pe.wcp` | `Wine` | `c1257c4da04ca027` |
+| 8 | `unixhalf-ml2150-poolwin-native` | `unixhalf-ml2150-poolwin-native.wcp` | `UnixHalf` | `108dcea105f6bec0` |
 
-`Madeira-D3D12-v1-dxil-native.wcp` (`UnixHalf`) stays **disabled**: the
-D3D12 PE path is what this stack was verified with.
+Two notes that cost a run each when ignored:
+
+- **Only one `UnixHalf` may be enabled** — two alive at once make each half's
+  own log lines disagree about what is happening.
+- Installing `ml1431c-l1miss-window-fex` **disables `ml1449-chaingrowth-fex`**,
+  because both write `${sysarm64ec}/xtajit64.dll`. One FEX half at a time.
+- `[wcp] 8 enabled package(s): 7 links, 2 failed` is normal: it appears in good
+  runs too. It is background noise, not a fault (2026-11-29, §22).
 
 ### Which type can replace which DLL (measured, not assumed)
 
@@ -237,3 +269,47 @@ Consequences, both now implemented rather than planned:
 and imported by hand. A path like `dist/Madeira-D3D12-v7-pe.wcp` in these docs
 means "build this", not "it is in the tree". The runtime work itself lives in the
 Madeira/`ios` commits, and `dist/SHA256SUMS` is a local record.
+
+## Measured 2026-11-29 (third session): two instruments fixed, one lever retired
+
+The campaign doc in the Madeira tree carries these as §19–§22 with the full
+evidence. The three facts that change what to do next:
+
+**1. The `ml1431` L1-miss verdict was unmeasurable, and is now fixed.**
+`Buckets[64]` accumulated for the whole session while the share divided by one
+window, so it printed `top bucket holds 3036.9%` (an `N0` of ~31.8M over a
+1,048,576 denominator). The verdict beside it used `N0 > 524288`, which a
+cumulative counter passes minutes into any run, so "the block re-enters through a
+path that skips L1" was asserted, never measured. `Madeira`'s
+`build/fex-patches/0004-l1-miss-buckets-per-window.patch` reports the delta since
+the previous print. On device the corrected line now reads
+`top miss_rip[0]=0x7070780000 (216011) ... 20.6% of 1048576 window misses (no
+single RIP dominates)`, with counts that agree with the share.
+
+The answer is **workload-dependent**, which the cumulative counter structurally
+hid: replaying a longer run through the same formula gives 53–99% over its first
+~40M misses and 21–47% afterwards. Also `crc=0` on every print, so these misses
+are **not** `ValidateCRC`-driven — chunk-granular SMC invalidation would not fix
+them. That closes half of ml1340's open question.
+
+**2. Cutting FEX recompiles 18% bought no hitch relief — lever retired.**
+`[code-buffer] chain at budget ... starting a new chain` clears the code cache,
+and on iOS the chain budget is 128 MB (four 32 MB generations). Raising
+`FEX_CODE_BUDGET_MB` to 256 (config-only, same `xtajit64.dll`) cut clears 4→3 and
+compiles 99.5→81.4 per window, footprint not worse (6048→5941 MB) — and hitches
+were **unchanged** (0.0217→0.0211 per window). So the recorded
+`corr(fps, compiles) = −0.59` is not a volume effect. A cross-run block cache, a
+bigger budget, or fewer clears should **not** be expected to fix the stutter.
+
+**3. `[CB_COMPILE]`'s `top_rip[0..2]` cannot answer its own question.** The
+16-slot histogram is filled round-robin, so after any real activity it holds the
+16 most *recent* RIPs at `n=1` — the same defect as (1), and it prints with the
+same unreadable `0xADDRxN` format. Its stated purpose, "a few RIPs repeating =
+thrash vs thousands = new code", is not measurable until it keeps per-RIP counts.
+
+**One more measured shape, unexplained.** The worst single stall in a load
+session held the GPU 3960 ms on **3 lists / 177 commands** (22 ms per command,
+~1000× the 14–26 µs of the throughput-limited events) with the CPU waiting
+0.0 ms. That is a one-time per-command cost (PSO compile / residency commit), not
+draws. Notable but a single event; correlate `ml1439` with the PSO and residency
+counters on a run that reaches gameplay before acting on it.
