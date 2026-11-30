@@ -313,3 +313,33 @@ session held the GPU 3960 ms on **3 lists / 177 commands** (22 ms per command,
 0.0 ms. That is a one-time per-command cost (PSO compile / residency commit), not
 draws. Notable but a single event; correlate `ml1439` with the PSO and residency
 counters on a run that reaches gameplay before acting on it.
+
+## The farm trap has a second victim: both online instruments (2026-11-29)
+
+The table above says an arm64ec DLL belongs on `${sysarm64ec}`. Two packages
+shipped on `${system32}` instead, and because `${system32}` is not mirrored into
+`sysx64` they were enabled, listed, and never loaded:
+
+| package | should have been |
+|---|---|
+| `ml1438-httpsum-pe` (`winhttp.dll`, `[http]`) | `${sysarm64ec}/winhttp.dll` |
+| `ml1443-wininet-httpsum-pe` (`wininet.dll`, `[http-inet]`) | `${sysarm64ec}/wininet.dll` |
+
+That is why "Xbox Live never verified" survived two instruments: both were
+inert. Repackaged as `ml1438b-httpsum-sysarm64ec-pe.wcp` and
+`ml1443b-wininet-httpsum-sysarm64ec-pe.wcp` (same DLLs, correct farm), imported
+with `links=1`.
+
+**Do not use `SizeOfImage` to prove a package loaded.** The packaged DLL and the
+bundle's own `arm64ec-windows` copy are the same build, so their sizes match
+exactly (`winhttp` 0xb0000, `wininet` 0xf0000) and the test cannot tell them
+apart. Use content — the instrumented copies are the only ones containing the
+`[http]` / `[http-inet]` tag:
+
+```sh
+strings -a app/Madeira/arm64ec-windows/winhttp.dll | grep -c '^\[http\]'   # 0
+```
+
+`[wcp] N package(s): M links, K failed` never names the failures. It appears in
+good runs too, but the line cannot distinguish routine noise from a silent
+instrument, so itemise it before trusting a "package is live" claim.
