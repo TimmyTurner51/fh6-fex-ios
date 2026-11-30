@@ -343,3 +343,15 @@ strings -a app/Madeira/arm64ec-windows/winhttp.dll | grep -c '^\[http\]'   # 0
 `[wcp] N package(s): M links, K failed` never names the failures. It appears in
 good runs too, but the line cannot distinguish routine noise from a silent
 instrument, so itemise it before trusting a "package is live" claim.
+
+**Corrected 2026-11-29.** Every failure site in `madeira_apply_wcp_components`
+*does* dprintf its own reason (ml1432 added that), so "never names the failures"
+was too strong: the individual failures are named, and it is the *summary* that
+was unattributed. The sharper problem is that a run reported `2 failed` with no
+`link failed` line anywhere in a 4.8 MB log, and reconstructing the loop against
+that session's `state.json` accounts for all 8 links and no failures at all. So
+nothing could be checked against the number. It now prints the ids
+(`2 failed -- <id>(1), <id>(1)`), pinned by
+`tests/host/check-wcp-link-attribution.py`. The change needs an app rebuild and
+install to take effect on device.
+
