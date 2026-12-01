@@ -46,29 +46,47 @@ file is the only list of what to install and which keys are load-bearing.
 
 ## Install this stack
 
-Measured from the device's own `Components/state.json` on 2026-11-29 (8 enabled).
+Measured from the device's own `Components/state.json` on 2026-11-30 (9 enabled).
 All are imported into Madeira's app `Documents/Import` (inside LiveContainer),
 then enabled in Madeira's component list. Types matter — the component type
 decides the install target.
 
 | # | component | package | type | sha256 (first 16) |
 |---|---|---|---|---|
-| 1 | `ml1431c-l1miss-window` | `ml1431c-l1miss-window-fex.wcp` | `FEXCore` | `915029474eed90e0` |
-| 2 | `FH6-iOS-1.9` | `FH6-iOS-1.9-k32bare-pe.wcp` | `Wine-Builtin` | `4ced97ff8e0c0c9d` |
-| 3 | `FH6-iOS-1.18-comctl32td-stripped` | `FH6-iOS-1.18-comctl32td-stripped-builtin.wcp` | `Wine-Builtin` | `c5699bf16a94fa45` |
-| 4 | `FH6-iOS-1.24-comctl32td-ec-sysfarm` | `FH6-iOS-1.24-comctl32td-ec-sysfarm.wcp` | `Wine` | `a791bd2c4ac9f7a3` |
-| 5 | `FH6-iOS-1.26-ucrtbase-strnicmp` | `FH6-iOS-1.26-ucrtbase-strnicmp-pe.wcp` | `Wine` | `39c271c914639922` |
-| 6 | `FH6-1.27-no-skip-draws` | `FH6-1.27-no-skip-draws-pe.wcp` | `Wine` | `2498ff5cd5e379a7` |
-| 7 | `ml1438-httpsum` | `ml1438-httpsum-pe.wcp` | `Wine` | `c1257c4da04ca027` |
-| 8 | `unixhalf-ml2150-poolwin-native` | `unixhalf-ml2150-poolwin-native.wcp` | `UnixHalf` | `108dcea105f6bec0` |
+| 1 | `FH6-iOS-1.9` | `FH6-iOS-1.9-k32bare-pe.wcp` | `Wine-Builtin` | `4ced97ff8e0c0c9d` |
+| 2 | `FH6-iOS-1.18-comctl32td-stripped` | `FH6-iOS-1.18-comctl32td-stripped-builtin.wcp` | `Wine-Builtin` | `c5699bf16a94fa45` |
+| 3 | `FH6-iOS-1.24-comctl32td-ec-sysfarm` | `FH6-iOS-1.24-comctl32td-ec-sysfarm.wcp` | `Wine` | `a791bd2c4ac9f7a3` |
+| 4 | `ml1438b-httpsum-sysarm64ec` | `ml1438b-httpsum-sysarm64ec-pe.wcp` | `Wine` | `30b778d3bbab2961` |
+| 5 | `ml1443b-wininet-httpsum-sysarm64ec` | `ml1443b-wininet-httpsum-sysarm64ec-pe.wcp` | `Wine` | `bd6e16e24f3d7bd6` |
+| 6 | `FH6-iOS-1.27-ucrtbase-fastpath` | `FH6-iOS-1.27-ucrtbase-fastpath-pe.wcp` | `Wine` | `f2b40c7c0274a53e` |
+| 7 | `FH6-1.29-mip-linear` | `FH6-1.29-mip-linear-pe.wcp` | `Wine` | `9df01a62bbc2163d` |
+| 8 | `ml1451-cbrip1024` | `ml1451-cbrip1024-fex.wcp` | `FEXCore` | `107b3f6c093eb3f0` |
+| 9 | `unixhalf-ml2300-syscensus` | `unixhalf-ml2300-syscensus-native.wcp` | `UnixHalf` | `778091339c4209b1` |
+
+**The stack changed on 2026-11-30**, so an older reading is not comparable to a
+new one without checking this table first:
+
+- `FH6-1.29-mip-linear` replaced `FH6-1.27-no-skip-draws` + the old D3D12 layer.
+  It carries `tex-drop-mip-linear`: linear (non-sRGB) maps — normal, roughness,
+  metallic, AO — keep their mips while sRGB colour maps drop them. Before this,
+  `tex-drop-mip = 2` was dropping mips on 5,052 of 7,835 textures (64%), and those
+  are exactly the maps whose high-frequency content *is* the lighting response,
+  which is why car paint read as flat matte plastic. Measured phys peak 4,573 of
+  6,144 MB with the full rung on, so the memory did not go up.
+- `unixhalf-ml2300-syscensus` is the half that histograms the trap/syscall
+  number at each sampled RIP. `unixhalf-ml1125-yieldwindow` (adaptive-yield
+  window fix) and `unixhalf-ml1460-clock` (monotonic audio clock) are the other
+  halves; again only one `UnixHalf` may be enabled.
+- `ml1451-cbrip1024` replaced the `ml1449` FEX half.
 
 Two notes that cost a run each when ignored:
 
 - **Only one `UnixHalf` may be enabled** — two alive at once make each half's
   own log lines disagree about what is happening.
-- Installing `ml1431c-l1miss-window-fex` **disables `ml1449-chaingrowth-fex`**,
-  because both write `${sysarm64ec}/xtajit64.dll`. One FEX half at a time.
-- `[wcp] 8 enabled package(s): 7 links, 2 failed` is normal: it appears in good
+- Installing a new FEX package **disables the previous one** (`ml1451-cbrip1024`
+  replaced `ml1449`), because they all write `${sysarm64ec}/xtajit64.dll`. One
+  FEX half at a time.
+- `[wcp] 9 enabled package(s): 8 links, 2 failed` is normal: it appears in good
   runs too. It is background noise, not a fault (2026-11-29, §22).
 
 ### Which type can replace which DLL (measured, not assumed)
@@ -354,4 +372,90 @@ nothing could be checked against the number. It now prints the ids
 (`2 failed -- <id>(1), <id>(1)`), pinned by
 `tests/host/check-wcp-link-attribution.py`. The change needs an app rebuild and
 install to take effect on device.
+
+## Measured 2026-11-30: the graphics root cause, and the frame is latency, not work
+
+Seven results, each with the number that supports it. The theme: the easy
+explanations (GPU, thermal, the D3D12 layer, compilation volume, the sync storm)
+were each measured and ruled out, which moved the problem to scheduling latency
+and guest syscall traffic.
+
+**1. "Broken graphics" is `tex-drop-mip = 2`, and it was crushing 64% of the
+lighting response.** The new census split shows 5,052 of 7,835 crushed textures
+are linear maps — normal, roughness, metallic, AO, detail — whose high-frequency
+content *is* the material response. `tex-drop-mip` had no format exemption.
+`tex-drop-mip-linear` now sets the drop level for non-sRGB formats separately
+(`-1` follow, `0` full resolution, `n` drop n). First rung measured: phys peak
+4,573 of 6,144 MB, no jetsam — memory went **down**, so `0` is now set.
+
+**2. A silent correctness bug the instrumentation exposed.** `CopyTextureRegion`
+and the buffer→texture upload returned early and silently when the destination
+level had been dropped. Now counted: **4,354 copies discarded in one session**.
+Open: whether that is the harmless tail of a full-chain upload or real streamed
+updates.
+
+**3. The slow frame is scheduling latency, not throughput.** Over 1,753 `[xp]`
+samples in one cold run: menus at 60 fps use **2.82** cores running / **4.44**
+cores queued; gameplay below 25 fps uses **2.99** running / **8.22** queued. CPU
+use is flat while the queue nearly doubles. `corr(fps, runnable cores) = -0.604`,
+`corr(fps, cpu cores) = -0.129`. Quote the correlation and the 60-vs-17 spread;
+on a 6-core device 2.99 running with 8.22 queued leaves ~3 cores apparently idle,
+so the absolute number is withheld until a second signal agrees.
+
+**4. Thermals are refuted with three independent signals.** `thermal-limited`
+is 0 s, no `[thermal]` transition is logged (LogStore records only changes, so
+`.serious` is simply the steady state), and 25 menu windows held exactly 60.0 fps
+— a throttled clock cannot hold a vsync cap. The Android reference reaches
+90–100 °C and still gets 30–45 fps. Quote `thermal-limited`, never
+`ProcessInfo.thermalState`.
+
+**5. The 122 ms D3D12 worker is not the bottleneck.** Measured ~4 ms/frame (§9.38),
+and 113 of 114 hitch frames are guest CPU (§9.70). Live log agrees:
+`ExecuteCommandLists 0.04–0.81 ms`, `Present 0.01 ms`. Roughly 85% of the frame
+is the title's own execution.
+
+**6. The adaptive yield's sleep guard could never fire.** The streak counter reset
+to zero whenever two yields were more than 2 ms apart — and a yield costs ~2.8 ms
+off-core, so the next yield was *by construction* >2 ms later and
+`streak > threshold` was unreachable even at `yield-streak = 0`. Adding
+`yield-window-us` (50,000) made streaks build: **slept 0 → 634–9,940/s**, max
+streak 108,795. Negative result: frame rate and core placement did not move
+(mean 37.22 vs 37.19 fps, P-core share 47.5% vs 47.4%), which refutes the
+hypothesis that heavy yielding pushes the title onto E cores. Kept as a spin/heat
+win, not an FPS win.
+
+**7. `MADEIRA_FASTSYNC_SEM` was reported shipped but was missing from the config.**
+The runtime defaults it OFF, so every run since the −84% measurement paid the full
+round-trip rate: **38,799 server requests/s and 24,000 QPC syscalls/s**, about
+**2,758 server round trips per 71 ms frame**. Now pinned in
+`configs/madeira.fh6-verified.cfg`. Two caveats: fastsync answers single
+non-alertable waits, so `SELECT_WAIT_ALL` over semaphores still round-trips
+(taking those is a `madeira_fastsync` code change, not a switch); and the
+`[xp]` line's P/E pairs each appear twice — first pair is milliseconds, second is
+GHz, `pgw` is page-wait ms — which caused a real misread of P-cluster clocks
+before it was relabelled `Pms/Ems/Pclk/Eclk`.
+
+**8. The next measurement is the syscall number.** 40–70% of sampled *running*
+native time lands on `libsystem_kernel` stubs, and `dladdr` cannot name an `svc`
+stub, so the census must read the trap number at the sample. That is what
+`unixhalf-ml2300-syscensus` does (`x16` histogram: negative = Mach trap, positive
+= BSD syscall). It is also why a burst showing `-59` (`swtch_pri`) at 80–97% must
+be treated with suspicion: the profiler suspends every guest thread 200× per
+burst, which is itself how threads land in the scheduler. `MADEIRA_LEAN_DIAG=1`
+turns `ios_guest_rip_profile` off; if the yield samples persist without it, they
+are the title's.
+
+### Measurement rule corrected on 2026-11-30
+
+- Real settle time with the title actually **stopped** is ~**405 s**
+  (`NotChargingReason` 16, `charging 0` → resumed at 405 s), not the documented
+  120 s. A 5 V brick reports charging while powering a 17 fps game, so
+  `fh6-thermal.py`'s charging check alone is not enough. `tools/local/fh6-cool.py`
+  now gates on (1) title gone, verified by `process-id-for-bundle-id`, then (2)
+  charging resumed. Budget ~7 min per arm.
+- `lc-control.sh` had treated a *broken tool path* as a *dead app*: given a
+  venv interpreter it ran the wrong subcommand (exit 127) and `lc_pid` swallowed
+  the error, so `release_livecontainer` returned success having killed nothing.
+  Every "cooled" window in one A/B still had the title live at 17 fps. Fixed;
+  gated by `tests/host/check-lc-control-verify.py`.
 

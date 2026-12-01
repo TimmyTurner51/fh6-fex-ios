@@ -1687,6 +1687,52 @@ Two things follow, and neither is comfortable:
   was added to separate those two, and the follow-up run aborted before reporting. **No
   result yet.**
 
+**CORRECTION (2026-11-29): the table above is stale by about four days, and
+three of its six rows are wrong.** Verified against `FEX/` at `182c9afda`, by
+symbol, not by memory:
+
+| claim in the table | verdict | where it actually is |
+| --- | --- | --- |
+| `FEX_POOL_CLONE` absent | **wrong — present and in use** | `FEXCore/Source/Interface/Core/Core.cpp:359,1775-2190`; `env.FEX_POOL_CLONE = 1` in `configs/madeira.fh6-verified.cfg:44`. The `libarm64ecfex-poolclone.dll` named above does not exist even in the reference (`bin/` holds only `libarm64ecfex.dll`) |
+| `FEX_FH6_FASTUD` absent | **wrong — ported under another name** | `FEX_FAST_UD`, `JIT/MiscOps.cpp:84-96`, `ARM64EC/Module.cpp:795-812`, `Dispatcher.cpp:791-805` |
+| `FEX_FH6_SPINSAMPLE` absent | **right, and it should stay absent** | Android-only (a `NtSuspendThread` sweep writing to `Z:\storage\...`); suspending arbitrary threads is both unavailable and hazardous on iOS |
+| `FEX_FH6_STATS` absent | **right, but redundant** | our own `[CB_SUMMARY]`, `[l1-miss]`, `[pool-slot]`, `[gen]`, `[gen-sweep]` answer the same questions |
+| `FEX_DISKCACHEMAXFILESIZE` absent | **right, but a non-feature** | it is in the reference's `README.md:87` only; this FEX lineage has no disk cache at all to cap |
+| cross-thread debug-register lookup | **right, and not a `0004` feature** | self-documented at `ARM64EC/Module.cpp:2038-2061` |
+
+Commit `63fe537b7` (2026-11-26) had already ported most of reference `0004`;
+`57489d3e1`/`182c9afda` added chained growth. So "the reference's load-bearing
+pieces are the ones we do not have" does not survive verification. Of the
+load-bearing `0004` mechanisms — batched SMC, stash reuse, chained growth,
+HostCode-only linking, `FEX_POOL_CLONE` templates, L2 fill, identity-copy elision,
+`FAST_UD` — exactly two are genuinely missing:
+
+1. **`OnCodeBufferAllocated` de-duplication (ref F12).** `Core.cpp:894-903`
+   appends every buffer to `CodeBufferList` with no map comparison. Both consumers
+   (`InvalidateCodeBuffersCodeRange` `:3279`, `InvalidateCodeBuffersBlock` `:3364`)
+   take the write lock **once per buffer**, so with chain growth on, a 4-buffer
+   chain sharing one map pays 4 acquisitions per protection change. ~6 lines,
+   and its cost *grows* with the ports already shipped.
+2. **Overflow continuation (ref F11).** `StartOverflowCodeBuffer`
+   (`CPUBackend.cpp:793`) has **zero call sites** — verified by grep. Both
+   "buffer full" sites still `ClearCodeCache` (`JIT.cpp:1317`, `:1561`), so every
+   exhaustion costs a whole-process L1/L2 flush plus `ResetCallRetStack`.
+
+Two claims about F11 that were checked and did **not** hold: it does not
+self-deadlock (the `LatestMutex` is taken in a scoped block at `:795-798` and
+released before `AllocateNew` is called), but its default budget is **1024 MB**
+at `:809` where the iOS path uses **128 MB** at `:749` — a real inconsistency to
+fix if it is ever wired.
+
+**Most important consequence for §12/§13:** nothing in reference `0004` fixes the
+boot-time JIT pool exhaustion, and two of its mechanisms make it worse by design
+(chain growth and overflow continuation both exist to *retain* memory). The lever
+that matches the evidence is `FEX_MAX_POOL_ARENAS` — `FEX_POOL_CLONE` arenas are
+4 MB each carved from the same 768 MB pool, 64 by default = **256 MB, a third of
+the budget**, and `src/LookupCache.h:136-148` already records that at 84 arenas
+every later 4 MB carve was refused (265k `[jit-pool] TAIL REFUSED`). The verified
+config does not set it, so the default 64 applies.
+
 ### 4ak. The reference's root cause is REAL and the app ships the broken copy
 
 Asked directly "does the DroidDeck code hide FEX from file/module queries?", so here is
@@ -3629,835 +3675,769 @@ that splits GPU work from CPU wait and can be aligned against `[xp]`, `[l1-miss]
 and `[ml1342]` heap timings in the same stream -- which is the measurement needed
 before touching the heap allocator.
 
-### 9.33 The objective this campaign is now measured against, and where the frame budget goes (2026-11-27)
+### 9.33 `ml1430` — the per-frame telemetry was dividing itself away: a regression that deleted the report-window reset (2026-11-29, offline from a 1.26M-line log)
 
-**Goal.** Forza Horizon 6 boots **all the way into gameplay** on iOS with no major
-stutter, crash or lag: **60 fps with no hard frame drops**, in loading, menus and
-race. The in-game **settings page** is the path that must be exercised, because
-it is where the deterministic crash has to be resolved; once it is, the gameplay
-emulation is cleaned up rather than left with probe code. **Anti-cheat must not
-be punishing** the emulator or the game -- the run has to be faithful, real and
-working, not a bypass. **Tree rule:** edits made only to measure are reverted;
-only a measured behaviour change is committed, as `build/{fex,wine}-patches`
-plus a section here. **Loop:** `tools/local/dev-run-fh6.sh` -- imports any `.wcp`
-waiting in Import, restarts Madeira, finds the FH6 tile, taps its cover (not its
-label: the label sits in the home-indicator strip), opens the details sheet,
-drives the menus, opens Settings, then watches the log and returns
-`verdict: CRASH` / `verdict: STALL` the moment either happens instead of sleeping
-out a fixed wait.
+§9.32 fixed the census so it would compile, and then the next run produced 1.26 M
+lines that all agreed on one thing: nothing ever happened. `[perf] ml1109` read
+`ExecuteCommandLists 0.0, Signal 0.0, fence waits 0.0` on **1 037 092 of
+1 037 093 lines**, while the cumulative counter on that same line showed
+`cbs=296 306`. Both numbers come from the same process in the same second. The
+per-frame figures were wrong, and wrong in the direction that hides exactly the
+spikes this telemetry exists to find.
 
-**ml1402 -- the CRT's string routines were scalar (shipped, measured).**
-Wine ships architecture-specific string code only for x86, so ARM64/ARM64EC ran
-`while (*s) s++;` `strlen`. A device profile of the loading screen put **15.5% of
-all sampled CPU** in that one function, and 14.5% in `memcmp`. 0003 patch:
-word-at-a-time `strlen`/`strnlen`/`strchr` and a `strcat` built from them; the
-pointers are aligned first so every 8-byte load stays inside one page.
+**This is a regression introduced by `ea22407a`** -- the unclosed-brace fix that
+made §9.32's census compile. That commit deleted this line, which ended every
+report:
 
-| share of native samples | before | after |
-|---|---|---|
-| `ucrtbase!strlen` | 15.5% | not in the top 12 |
-| `ucrtbase` total | ~50% | ~16% |
-| `ucrtbase!memcmp` | 14.5% | 2.7% |
-| `presents` / 10 s (loading) | median 141 | median 152 |
-
-The frame rate did not move, because the profile simply moved to what is left.
-
-**The next two ceilings, measured, in order.**
-1. `RtlWakeAddressAll` **35.5%** + `RtlWakeAddressSingle` **11.0%**, with
-   `wakeAll 926,475/s` against `WaitOnAddress 1,188/s` -- ~926K wake-alls/s on
-   addresses with almost no waiters, and `CS wait 810 ms/s`. Turning the
-   WaitOnAddress counters off (`env.MADEIRA_SYNC_LEAN = 1`) halves the first
-   (35.5% -> 18.0%), drops CS wait 810 -> 56 ms/s, and does **not** change the
-   frame rate: 15.2 fps against 14.1 fps. So the counters are a real cost
-   (fixed by batching them, ml1403) but not the limiter.
-2. The GPU. In the same runs `[perf] ml1108` reports **gpu 15-29 ms per frame**
-   at 6-23 fps with `cpu_blocked_in_retire` at 0%: the GPU alone now caps
-   ~34-50 fps. The per-frame split (ml1140 census + `[ml1342]` heap timings)
-   lives in `Madeira-D3D12-v2`, which is packaged but not enabled.
-
-**The crash is deterministic and is not anti-cheat.** Two sessions died at the
-same guest block, `forzahorizon6.exe+0x1676CA0` (run 1: block `0x7056086ca0`,
-base `0x7054a10000`; run 2: `0x70568d6ca0`, base `0x7055260000`). The fatal dump
-names the mechanism: `[x86_live] RAX=0x10 RCX=0x7666889d80`, `[x86_stk] @RSP-8 =
-0x70568d6ca0`, `[x86_dispatch] [RCX+0x428]=0x0`. The preceding block computes
-`*(rcx+0x80) + *(rcx+0x9c)*0x18 + 0x10`; with `[RCX+0x80] == 0` that value is
-exactly the `0x10` RAX holds, and the next `movsxd rcx,[rax]` faults. The dialog
-belongs to the game's own `crashhandler64.dll`; no EAC/BattlEye/Denuvo module is
-loaded, the protector's VEH handler (`forzahorizon6.exe+0x53E3708`) is on live
-thread stacks, and the `[alloc-fail] status=c0000045 protect=0x0` commits fire
-64-65 times in the runs that do **not** crash as well. The window before the
-death is a parsing burst (`ucrtbase!strtof` 573K/s, `isalpha` 426K/s, `isupper`
-424K/s, `x64->EC` 1.68M/s) with 40K draws in flight at 6-10 fps.
-
-### 9.34 The four-second frame was DEFAULT buffers on file-backed storage (2026-11-27)
-
-The stall that reads as a hang is a GPU cliff, not a CPU one. `[perf] ml1108` walks
-gpu/frame from 8 ms to **275 ms -> 2,950 ms -> 4,151-4,172 ms and stays there**,
-`gpu_busy` at 100% of wall, presents 0.2 fps, while `[probe] draw ... (3999 ms old)`
-shows every record waiting four seconds.
-
-Two independent causes, both measured on device by flipping one config line:
-
-* **`default-buffer-swap = 1`** put 607 MB of DEFAULT-heap buffers on file-backed
-  storage (inside the ml1154 count). With it at **0**, the multi-second frames
-  disappear: gpu/frame 8-31 ms (one 1,536 ms outlier), fps 16-18 sustained and a
-  60.0 fps window, full session, no crash. A GPU reading a buffer that lives on
-  disk is the cliff.
-* **`quiet-log = 0`** recreates the cliff on its own (4.1-5.0 s per frame), because
-  every draw then logs through `OutputDebugStringA`. It stays at 1.
-
-**`ind-probe = 0`** removes the per-draw indirect probe ([probe] lines): median fps
-**16 -> 22-23**, max 49.7, gpu 17-32 ms/frame. That is the emulation cleanup the
-goal asks for -- the probes were diagnostic code on the draw path.
-
-**The pause menu is a TAB STRIP, not a list.** Measured on screen: Escape opens it
-(Enter does not), the strip runs along the top edge (`LB CAMPAIGN | BUY ...`, the
-CHARACTER tab selected) and is switched with **LB/RB**, and Settings is one of the
-tabs. OCR reads only the selected tab plus its neighbours, so a Settings search has
-to cycle the strip rather than look for a row: `tools/local/dev-run-fh6.sh` now
-presses Escape, verifies a pause menu is up, cycles RB then LB with the tabs it saw
-printed at every step, and verifies a settings screen (`Video|Graphics|Audio|...`).
-
-**Parked: ml1403 (batched WaitOnAddress counters).** The counters are a real cost
-(CS wait 810 -> 56 ms/s when off, RtlWakeAddressAll share 35.5% -> 18.0%) but the
-`__thread` form of the fix faulted at address 0 during boot (`[xlate-exec] ...
-copy_owner=0x0`, process_exit_wrapper -1073741819): ntdll's own TLS is not
-established that early. The batched version has to be TEB-indexed, not `__thread`,
-before it is rebuilt; the known-good ntdll was restored.
-
-### 9.35 Halted here -- open exception (2026-11-27)
-
-Work on this goal was stopped by the user with one exception outstanding.
-
-**Exception: the crashed segment was never captured.** (RETRACTED, see 9.36: the
-"FH20 device loss" referred to here was read off a stale 26 Nov screenshot; the
-27 Nov 19:33 segment HAS now been pulled and contains no device loss at all --
-the only real crash record is the guest access violation at `exe+0x1676CA0`.)
-The session below ended because the device went unreachable when the app was
-backgrounded, not because of a GPU failure. Everything about the loss is therefore
-inference from the dialog and the on-screen HUD, not from the driver's own
-message: `[madeira-d3d12] ml1049 COMMAND BUFFER ENDED IN ERROR (#N): <Metal
-description>` has NOT been read, and every completed run logged `0 ENDED IN
-ERROR`, so the error is specific to the final, unpulled segment.
-
-Access state at the halt: `pymobiledevice3 usbmux list` -> `[]`;
-`xcrun devicectl list devices` -> iPhone14,5 `available (paired)`, but
-`devicectl device copy from --domain-type appDataContainer` fails with
-`CoreDeviceError 4016` ("device is not able to fulfill the requested usage
-assertion requirements", i.e. locked/screen off); `iosdev see` ->
-"could not establish a native RSD tunnel".
-
-**Resume order (mechanical, no guessing):** unlock the iPhone and enable
-LocalDevVPN -> pull `Documents/madeira-log.txt` -> read the `ml1049` line (and
-`ml1067` queue-poisoned) -> if it is a timeout, find the pass the pause menu
-submits that blocks for seconds; if it is a fault/ignored submission, find the
-resource; fix that, then re-run the settings path and only then resume the fps
-work (ml1403 TEB-indexed, ml1404 heap, census build check).
-
-Measured state at the halt, unchanged and reproduced: median **22-23 fps**
-(16 before `ind-probe = 0`), gpu 17-32 ms/frame, `default-buffer-swap = 0`
-required (with it at 1, gpu/frame pins at 4.15 s), `quiet-log` must stay 1,
-no crash and no `ENDED IN ERROR` in any run that completed.
-
-### 9.36 Retraction: the FH20 "Video Card Crash" was a stale screenshot (2026-11-27, resumed session)
-
-I reported that the crash was a GPU device loss, quoting an on-screen dialog
-`Error: Video Card Crash  Code: FH20`. **That image is dated 26 Nov 14:33:03** --
-`iosdev shot /tmp/s1.png` did not write the file at 19:2x (the device was already
-busy/locking), so `vision_analyze` read yesterday's PNG. The claim is withdrawn:
-it describes nothing that happened in the 27 Nov 19:0x-19:33 session.
-
-What the fresh pull of that session's `madeira-log.txt` (14.3 MB, ends 19:33:05)
-actually establishes:
-
-* the link ran **59.7 Hz and 60.0 Hz** in the last two windows (mean 16.8/16.7 ms,
-  longest gap 47.3 ms / 16.7 ms) with `game presents +117` per 10 s;
-* the game itself ran at **10.6-13.5 fps**, `gpu 24.9-34.0 ms/frame`,
-  `gpu_busy 26-39 % of wall`, `cpu_blocked_in_retire 0-4 %`;
-* d3d12 committed normally to the end: `batch #71000 committed (428957 lists so
-  far)`, `ml1042 last 600 lists: 425962 commands, 35101 draws`, `787 render passes`;
-* **zero** `COMMAND BUFFER ENDED IN ERROR`, zero `device_lost`, zero
-  `queue_poisoned`, zero `[exc-disp]`, no FH20 string -- the GPU never reported a
-  failure in this session;
-* the app was **backgrounded at 19:33:04.987** (`[bg-run] keeping Madeira running
-  in the background for: game`), which is also the moment the device stopped
-  answering usbmux/RSD.
-
-And separately: the **pause menu renders fine** -- `menu.png` (19:19:04, verified
-mtime) shows the tab strip with the car and the item list, so opening the pause
-menu does not crash the game. My LB/RB overlay taps at (2340,290)/(340,110) did
-not switch tabs; the menu closed instead, which is a coordinate problem in my
-script, not a title or layer defect.
-
-Consequence for the goal: the crash to chase is still the **guest access violation
-at `forzahorizon6.exe+0x1676CA0`** (the only `[exc-disp]` in both 27 Nov logs,
-17:07 and 17:59, no FH20 in either), with a zeroed call-ret chain; and the lesson
-recorded here is to check a screenshot's mtime before reasoning from it.
-
-### 9.37 No D3D12 component was ever being loaded (2026-11-28)
-
-`drive_c/windows/system32/d3d12.dll` in the guest prefix is a **symlink into the
-madeira-wine component** -- `Components/madeira-wine-wine/files/arm64ec-windows/
-d3d12.dll` (159-byte link, target file 804,864 bytes, banner
-`madeira-d3d12 M2 Nov 26 2026 10:33:59`) -- not into any `*-d3d12-*` package.
-`system32/madeira_d3d12.dll` is a 233-byte link, so the two names resolve to
-different files and the loader takes the wine half's copy.
-
-Consequence, measured by installing a fresh build and reading the banner back:
-`Madeira-D3D12-v2(-pe-wine)`, `ml1342-d3d12hitch-pe`, and `ml1406-autopsy-pe` were
-imported, listed `enabled: true` in `state.json`, created their links (`files=3
-links=3`), and **none of them ran**. Every d3d12 number in 9.34-9.36 -- including the
-ml1342 heap timing and the "ml1140 census is suppressed" conclusion -- came from the
-Nov 26 DLL, not from the packages named next to it.
-
-Fix used for testing: push the built `d3d12.dll` over
-`Components/madeira-wine-wine/files/arm64ec-windows/d3d12.dll` (old file backed up to
-`/tmp/wine_d3d12_old.dll` on the Mac; the wine half can be restored by reinstalling
-its package). The app's own component relinking needs fixing separately -- enabling a
-D3D12 package has no effect while `system32/d3d12.dll` points at the wine half.
-
-### 9.38 The wall is the wake path, measured twice (2026-11-28 01:4x)
-
-With the correct layer finally loaded (9.37) the sampled profile reads, per second:
-
-| symbol | rate |
-|---|---|
-| `ntdll!RtlWakeAddressAll` (sync.c:1479) | 241,943/s |
-| `ntdll!RtlWakeAddressSingle` (sync.c:1523) | 195,763/s |
-| `ucrtbase!_strtof_l` (string.c:1067) | 68,015/s |
-| `d3d12!+0x54dd0` | 40,909/s |
-| `ucrtbase!_ltoa_s` (string.c:2109) | 29,866/s |
-| `ucrtbase!fmod` (musl) | 25,349/s |
-
-and the frame numbers say the same thing from the other side: `[perf] ml1406 autopsy`
-trips at **27-37 ms frames with gpu 0.7-12.2 ms and cpu-wait 0.000 ms**, steady state
-**31.1 fps, gpu 3.7 ms/frame, gpu_busy 12% of wall, cpu_blocked_in_retire 0%**. Nothing
-is waiting on the GPU and nothing is waiting in our retire path; the time is CPU
-between presents.
-
-Call rate is ~926K `RtlWakeAddressAll`/s against ~1.2K `WaitOnAddress`/s, i.e. the
-guest wakes addresses nobody is parked on. The cost is per call, not per waiter: at
-~500 cycles a call (ARM64EC cross-DLL thunk + spin lock + queue walk) that is about a
-fifth of a core, which matches the share above.
-
-Two earlier conclusions are corrected here: `ios_srw_note` was NOT the 241K/s symbol
-(the offset had shifted; it is `RtlWakeAddressAll`), and the fix attempted for it --
-`ios_sync_lean` defaulting to TRUE -- did work (the SRW ring no longer appears in the
-top list) but was never the problem.
-
-`ml1407` tolower is a confirmed win: 71,014/s -> 16,225/s (ASCII fast path in
-`_tolower_l`/`_toupper_l`, `wine/dlls/msvcrt/ctype.c`).
-
-**Not attempted yet, on purpose:** an early-out in `RtlWakeAddressAll` keyed on a
-global parked-waiter count. It looks like the obvious 20% but a lost wake is a hang,
-and getting the ordering wrong (waiter increments after the waker reads zero, then
-parks) turns a performance bug into a deadlock. It needs the waiter's register-then-
-recheck-under-lock sequence changed in one place, with the queue lock still held
-across both, before it can be trusted on device.
-
-### 9.39 Correction to 9.38: the "wake path" was a nearest-symbol artefact (2026-11-28)
-
-The same window that ranked `RtlWakeAddressAll` first also printed the counters for
-those exact functions:
-
-```
-[xp-api] x64->EC 1,028,007/s ... | WaitOnAddress 0/s  wake1 0/s  wakeAll 0/s
-         | SetEvent 1701/s ResetEvent 126/s | wait1 3561/s waitN 734/s
-         | yield 1448/s | delay 558/s [<5ms 229 <20ms 268 >=20ms 61]
-         | CS contended 746/s, wait 26.1 ms/s
+```c
+g_perf_t0 = now.QuadPart; g_perf_presents = 0; g_perf_cbs = 0;
+g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0; g_perf_first_start = 0;
 ```
 
-**Zero** WaitOnAddress/wake calls in that interval (the ml1402-era 926K/s figure was a
-different, earlier run). A function that is never called cannot own 241,943 samples/s,
-so the ranking is a symbolisation artefact: these builds are linked with
-`-Wl,-debug:dwarf` and a large part of ntdll (the ARM64EC transition / syscall
-gateway) has no symbol of its own, so `llvm-symbolizer` attributes those PCs to the
-nearest preceding export -- `RtlWakeAddressAll`, `RtlWakeAddressSingle`,
-`_strtof_l`, `_ltoa_s`. The `ml1407` tolower result is unaffected: 71,014 -> 16,225/s
-was a real, named, small function that the fast path demonstrably changed.
+and put the census block in its place. Without the reset:
 
-What the counters actually establish about the wall:
+- `g_perf_t0` is assigned only in `if (!g_perf_t0) { ... }`, so
+  `wall = (now - g_perf_t0)` is the **age of the session**, not of the report.
+- `g_perf_presents` is incremented and **never reset**, so the per-frame
+  denominator is the lifetime present count.
+- The numerators are still reset at the end of each report.
 
-* **x64->EC ~1,000,000 transitions per second**, EC->x64 ~23,000/s. At a few hundred
-  cycles a transition this is the single largest CPU item in the run, and it is
-  spread over many small builtins rather than concentrated in one.
-* CS waits total 26 ms/s, delay sleeps 558/s with 61 over 20 ms -- no lock storm and
-  no sleep storm.
-* 31.1 fps with gpu 3.7 ms/frame, gpu_busy 12%, cpu-wait 0.000 ms: the guest is
-  executing, not blocked.
+So `wall >= 5.0` became true at the first five-second report and **stayed true**.
+Every subsequent `Present()` re-entered the entire report block: fifteen
+formatted `d3d12_log` calls per frame, on the present thread, **while holding
+`g_perf_lock`** (the lock spans the whole block). At ~37 fps that is ~560 lines a
+second, 225 KB/s, and a **248 MB log in a nineteen-minute session** -- an I/O and
+formatting cost that is itself a source of frame-time variance, which is the
+thing being measured.
 
-So the next class of work is **FEX-side**: fewer guest->ARM64EC transitions (inlining
-or direct-binding hot imports instead of a per-call thunk), not another libc micro-fix.
-Everything found below the transition cost is single-digit percent.
+Each report covered exactly one frame while dividing by up to 68 000 lifetime
+presents. Every per-frame metric was therefore `x / 68 000`, which prints as
+`0.0`. `g_fh_n` was reset at the end of each report too, so the census collected
+**one sample per window**: every line read `frames 1`, and `p50 = p99 = worst`
+were the same frame -- `worst` was whatever the last frame happened to be, not
+the worst.
 
-### 9.40 The 31 fps figure was measured on a throttled phone (2026-11-28)
+The tell is that exactly **one** line in the whole log looked sane: the first
+report, whose window genuinely was five seconds (`over 491` fence advances, the
+only non-zero `ExecuteCommandLists` reading, `2.3`). Everything after it is the
+same measurement divided by a denominator that kept growing.
 
-Two lines settle where the frame time is NOT, and one explains the rest:
+`ml1430` restores the reset, with two deliberate differences:
 
-```
-[perf] replay split per frame: lock wait 0.00 ms  prebuild 0.00 ms  draw 0.00 ms
-       indirect 0.00 ms  dispatch 0.00 ms  copy 0.00 ms  clear 0.00 ms  barrier 0.00
-[xp] cpu=888 (thr 857) P=45 E=843 run=2950 pgw=0.2 GHz  P=1.31 E=1.70  Minst=2344 IPC=1.57
-```
-
-* **The layer's replay path costs 0.00 ms/frame.** Every stage the replay split
-  reports -- lock, prebuild, batch, draw, indirect, dispatch, copy, clear, barrier --
-  is zero in the same window that runs at 31 fps. Our encode/translate path is not
-  the wall.
-* **The P-core cluster is at 1.31 GHz** (`P=1.31 E=1.70`) against a 3.2 GHz nominal
-  (`pgw=3.2 GHz` seen in another sample), with battery at 15-20 % and thermal `Hot`.
-  An A15 P-core runs to ~3.2 GHz, so the phone was running at about 40 % of its
-  clock. The 60->31 fps drop is measured against that.
-
-So the honest standing of the goal: 60.0 fps windows have been observed at the title
-and in gameplay on this build; the 31 fps plateau was recorded while the device was
-thermally and battery limited. Any further fps comparison must be made on a cool
-device at healthy charge, otherwise the measurement is comparing software to a
-throttle.
-
-Work that remains genuinely open: the ~1,000,000 guest->ARM64EC transitions per
-second (FEX-side; not a libc micro-fix), and the settings-path navigation, which is a
-script problem (the pause menu is an LB/RB tab strip reached with Escape).
-
-### 9.41 The hard frame drops are residency commits; the 30 fps is still the CPU (2026-11-28)
-
-`ml1410` times `MTLResidencySet_commit` and prints only when it costs real time. On a
-cool device (BAT 35 %, `Warm`, P=1.93 GHz) with the correct layer loaded:
-
-```
-[perf] ml1410 residency commit 70.1ms with  68 allocations added since the last one
-[perf] ml1410 residency commit 21.6ms with 386 allocations added
-[perf] ml1410 residency commit 97.3ms with  52 allocations added
-[perf] ml1410 residency commit 50.8ms with  68 allocations added
-[madeira-d3d12] ml1050 residency set: 1138 added, 106 removed (1032 members)
+```c
+g_perf_t0 = now.QuadPart;
+g_perf_presents = 0;
+g_perf_cbs_win = 0;                 /* new: windowed command-list count */
+g_perf_gpu_sum = g_perf_gpu_union = g_perf_wait_s = 0;
 ```
 
-Six commits >= 5 ms, 259 ms total, 97.3 ms worst -- and the member count says why: the
-commit walks **1032 members**, so its cost tracks the set, not the delta (70 ms for 68
-new allocations). `ml1406` puts a 499 ms frame and a 1161 ms frame on those bursts
-(`residency +233/-10`) while `gpu done this frame` stays at 3-12 ms.
+- `g_perf_cbs` stays a **lifetime total**, because the `ml1406` autopsy takes a
+  delta of it (`g_perf_cbs - g_apo_prev.cbs`) and would go negative if it reset
+  here. `ml1108` reports the new windowed `g_perf_cbs_win`, so `cbs=` and
+  `presents=` describe the same five seconds.
+- `g_perf_last_end` is deliberately **not** reset: cb start/end times are
+  absolute, and keeping the previous window's last end is what stops the GPU-busy
+  union double counting a list that spans the boundary.
 
-So there are two separate problems and they must not be conflated:
+Consequences, in order of importance:
 
-* **Hard frame drops (>50 ms)** -- residency commits at 10-97 ms per commit on a
-  1032-member set. Occasional, but each one is a dropped frame by the goal's own
-  standard.
-* **Steady 30.2 fps at gpu 3.8 ms/frame, cpu-wait 0.0 ms** -- the CPU, with
-  ~2.7M x64->EC transitions/s and every sampled d3d12 entry point (`500k/s` for
-  SetGraphicsRootDescriptorTable alone) matching the count. The bodies are thin --
-  `mad_record_root` is a bounds check and a push -- so the transition is the cost,
-  which is FEX-side work.
+1. **The hitch census is now real.** `ml1140` aggregates ~185 frames per window
+   at 60 fps, so `p99` and `worst` mean what they say and `>20/33/50 ms` can be
+   non-zero. Every "no hitches in the log" conclusion drawn from `frames 1` is
+   void -- the census could not have reported one.
+2. **Log volume drops by roughly 70x**, from ~225 KB/s to one report every 5 s.
+   The present thread stops doing ~560 formatted writes a second under
+   `g_perf_lock`.
+3. The cumulative `ml1108` average (`37.2 fps`, `gpu_busy 30 % of wall` over
+   1 849 s) was never wrong -- it was a lifetime average honestly reported. It is
+   now a 5 s window, which is the number that can be correlated with `[xp]`.
 
-Fixes verified on device this session: `ml1407` tolower 71,014 -> 16,225/s, `ml1409`
-_strtoui64_l's per-character _tolower_l call removed (symbol gone from the profile),
-D3D12 components actually load (9.37), lean sync by default (9.38).
+Shipped as `dist/Madeira-D3D12-v5-pe.wcp` (component `Madeira-D3D12-v5`), installed
+offline with `tools/local/wcp-install-offline.py`, which replaces the manual
+tap-through-component-UI import (and exists because the device has to be left
+alone to cool; see the thermal note below).
 
-Not attempted: making the residency commit cheap. Coalescing is unsafe -- an
-allocation must be in a committed set before a command buffer that references it runs
--- so the real options are a smaller set (per-command-buffer residency instead of one
-global set) or compaction, both of which need their own care.
+**Scope of the damage -- and what it does NOT invalidate.** The regression is
+`ea22407a` (2026-11-27 16:26). Every `[perf] ml11xx ... per frame` line from a
+build *at or after* that commit is "one frame divided by the session length" and
+must not be read as a rate. That includes the `encode split 0.00 ms`,
+`replay split 0.00 ms`, `gpu-traffic 0.0 MB` and `ml1137 barrier census 0.0`
+lines: those zeroes meant nothing at all.
 
-### 9.42 Three fixes deployed; warping gone, commits better but not solved (2026-11-28 11:0x)
+Figures from **before** `ea22407a` are unaffected, because the reset was still
+there -- so §9.24's `ml1120 worker busy 13.96 ms (9.0 jobs)`, `ml1116 43
+encoders/frame`, `ml1137 49.5 barrier entries/frame`, `encode split 0.3 ms` and
+`ml1109 32 polls/frame` remain valid readings, and the buckets §9.26 was chosen
+from still stand. Only the post-`ea22407a` runs (the ones that produced `gar.log`
+and its siblings) are void. The distinguishing test in any log: if `ml1140` says
+`frames 1` every time, the window reset is missing and the whole file's
+per-frame metrics are unusable.
 
-Deployed and verified on device:
+**Thermal context for the next run:** the device was hot enough that iOS paused
+charging (`IsCharging 0` on a connected 5 V brick, `TimeChargingThermallyLimited`
+1862 s, battery skin 40 degC) at 24 % charge, so the run has to wait for cooling
+regardless. `ml1108`'s lifetime average of 37.2 fps against 30 % GPU busy is
+consistent with §9.18's E-core pinning rather than with a GPU wall.
 
-* **`tex-drop-mip = 2 -> 0`** -- the reported "graphics warping". Dropping the top two
-  mip levels of large sampled textures makes the GPU sample the wrong level; with it at
-  0 the garage scene renders sharp (car body, reflections, guardrail, foliage correct in
-  a device screenshot at 11:10).
-* **`pso-lazy-libs = 0`** -- Metal libraries were being dropped and rebuilt on next use
-  (`15044 new Metal libraries`, `97 lazy pipelines built at first draw`, 6371 ms of
-  pipeline work). Deployment only; the first-START stall has more than one contributor
-  (see below), so this is not yet credited with a measured delta.
-* **`ml1411`** -- `mad_resident` commits every 96 additions instead of letting one commit
-  at the next command buffer carry the whole burst. Worst commit **97.3 ms -> 72 ms**,
-  residency set 1032 -> 653 members.
+### 9.34 The one trustworthy per-frame budget, and the 200-500 ms frames that are all CPU (`run7-win256.log`, 2026-11-28 21:12)
 
-**Still open, with the reason spelled out:** the commits are byte-scaled, not
-call-scaled --
-
-```
-residency commit 72.0ms with 54 allocations added (556 MB of new resources)
-residency commit 10.8ms with  2 allocations added ( 88 MB)
-residency commit 14.7ms with 369 allocations added (271 MB)
-```
-
--- so a count-based throttle cannot bound them. The byte trigger has to fire *during*
-the burst, i.e. from whichever thread is allocating, and that means committing
-`MTLResidencySet` from more than one thread. That is an abort risk, not a slow-frame
-risk, so it was not shipped blind. The two safe shapes are: (a) keep the single
-queue-thread commit and cap how many bytes are marked resident per frame, or (b) stop
-adding large textures eagerly and let Metal make them resident on first use.
-
-Also recorded: the first START press costs a one-time burst (a 2931.9 ms frame carrying
-a 166.4 ms commit with 351 allocations, a full window-tree enumeration, and
-`ucrtbase!tolower` back at 146,889/s = the pause menu loading its own UI assets and
-strings). That is a warm-up cost, not a steady-state one.
-
-### 9.43 The commit instrumentation told the truth, and it names a limit (2026-11-28)
-
-`ml1413` fixed my own measurement bug: the earlier `ml1410` line reported bytes
-accumulated since the last *logged* commit, which counted payload already committed by
-the silent byte-triggered path. It now prints the payload of that commit and the set's
-member count:
+`run7-win256.log` predates the regression in §9.33 and is the only log in the set
+whose per-frame telemetry is valid: 71 `ml1140` reports, 43 of them with a real
+frame count, 43/43 `ml1109` lines non-zero. Its shape is also the acceptance test
+for `ml1430` -- a correct window reads
 
 ```
-commit  5.6ms carrying  83 MB (121 members, 121 added total)
-commit  6.7ms carrying  50 MB (199 members)
-commit  9.0ms carrying  96 MB (459 members)
-commit 100.6ms carrying 514 MB (515 members)   <-- single large allocation
-commit 15.7ms carrying  82 MB (678 members)
-commit 53.3ms carrying   5 MB (747 members)    <-- member count, not bytes
+[perf] ml1108 5.0s: presents=300 (60.0 fps) cbs=1200 ...
 ```
 
-What that establishes:
+`presents` near 300 and `cbs=1200` (4 command lists a frame, matching `ml1109
+ExecuteCommandLists 4.0, Signal 4.0`). Any build that prints `presents=0`, or one
+report per frame, still has the §9.33 bug.
 
-* **The byte throttle works where it applies**: multi-allocation bursts now commit in
-  50-96 MB pieces at 5-9 ms instead of one wiring pass.
-* **One ~514 MB allocation still costs ~100 ms**, and no commit schedule can split it
-  -- an allocation is wired whole. Worse, the trigger is blind to it: heap members are
-  made resident through the heap (`mad_resident(d, heap)` at heap creation), which never
-  calls `mad_acct`, so those bytes never reach the 64 MB counter.
-* **Member count matters too** (53.3 ms for 5 MB at 747 members), so the cost is not a
-  single variable.
+**The per-frame budget at a clean 60 fps** (16.7 ms frames, from the same log):
 
-Honest limit on the evidence: hitch counts vary more between runs than between my
-changes (1366/670/991 ms in one run at BAT 25 % / Hot vs a 173 ms best earlier), so
-cross-run hitch comparisons from tonight are not evidence. What is trustworthy is
-within-run data (payload vs commit time, above) and symbol-level profile deltas
-(tolower 71,014 -> 16,225/s; `_strtoui64_l` gone).
+| site | per frame |
+| --- | --- |
+| caller thread, `ExecuteCommandLists` + `Present` (`ml1119`) | 0.02 ms |
+| D3D12 worker, replay (`ml1120` worker busy, 9 jobs) | 5.2-8.2 ms |
+| Metal encode calls (`encode split`, 63 calls) | 0.20 ms |
+| encoder open+end (62 encoders) | 0.56 ms |
+| replay split total, incl. 1221 state sets | ~0.90 ms |
+| GPU busy (`ml1108` per-frame gpu) | 2.7-4.9 ms |
+| fence/barrier syncs (`ml1116`) | 58.5 waits, 58.0 updates, 72.5 barriers |
+| barrier-caused syncs (`ml1137`) | 45.5, of which **40 "all"** |
+| attachment traffic (`gpu-traffic`) | **load 35.8 MB, store 44.6 MB**, 32.5 passes |
 
-Next real option: pre-warm the large heaps during load, or allocate them in chunks
-under 64 MB, so the 514 MB wiring pass never lands on a gameplay frame. That is a heap
-creation change, not a commit-path one.
+So on a normal frame the CPU side (worker ~8 ms) dominates a 16.7 ms budget while
+the GPU uses under 5 ms. That is the §9.18 heat problem in numbers: the emulator's
+CPU replay, not the GPU, is what the frame is made of.
 
-### 9.44 Full trace loop + what the commit cost actually tracks (2026-11-28 11:42)
-
-`tools/local/dev-run-fh6.sh` now writes a dated, self-contained hiccup report
-(`/tmp/hiccup-MMDD-HHMMSS.md`) whenever a verdict fires, containing: the fps series,
-the frames that tripped, hitches and the frame census, residency commits with their
-true payload, the caller-thread and sync split, the replay split, the emulation
-counters (transitions/locks/waits/yields), the per-thread instruction ladder
-(`[xp-t]`), the last translated blocks (`[block-ring]`), footprint/swap/L1/cache and
-the JIT pool. That is the "log everything, then trace" loop asked for; one run now
-produces the trace without the 15 MB log.
-
-The run it captured (35.9 fps, gpu 5.2 ms, cpu-wait 0.0 ms) settles the commit
-question:
+**The hitches are not GPU and not our fences.** Across the 43 valid windows, 16
+had a worst frame >= 100 ms, and thirteen of those were 213-514 ms:
 
 ```
-residency commit 44.8ms carrying 514 MB (516 members)
-residency commit  5.0ms carrying   7 MB (677 members)
-residency commit 11.3ms carrying  82 MB (681 members)
-residency commit 57.9ms carrying   2 MB (748 members)   <-- 2 MB payload, 58 ms
+worst   306.8ms  gpu   0.3ms  wait 0.0ms  ->  306.5ms unattributed
+worst   406.6ms  gpu   0.8ms  wait 0.0ms  ->  405.8ms unattributed
+worst   514.5ms  gpu   9.5ms  wait 0.0ms  ->  505.0ms unattributed
+worst   471.3ms  gpu   5.0ms  wait 0.0ms  ->  466.3ms unattributed
+worst   485.5ms  gpu   8.9ms  wait 0.1ms  ->  476.5ms unattributed
+...   total across just these 16 worst frames: 6 637 ms
 ```
 
-A commit that carries **2 MB** costing 58 ms proves the cost is **not the payload**.
-It tracks the resident set itself (members and their bytes): every commit re-walks
-what is already resident. That also means `ml1412`'s mid-frame byte/count triggers
-*add* commits that each pay this cost; they were a wrong turn, and the measured
-symptom did not improve with them.
+The GPU is idle (0.3-11 ms) and the game is not blocked in a fence wait
+(0.0-0.1 ms) for essentially the whole gap. So these are **CPU stalls**, and
+`ml1140`'s split was only ever able to say "not GPU, not waiting on us" -- it could
+not say which CPU site. That is exactly the hole `ml1420` was built to fill, and
+why it matters that §9.33 is fixed before reading it.
 
-**Consequence for the design (generic, not Forza-specific):** a single global
-residency set that is committed before every command buffer pays O(resident) per
-commit, forever. The fix is per-command-buffer residency (small sets attached to the
-submission that needs them) instead of one set for the whole process - that is an
-engine-level change in the layer, applicable to any D3D12 title, and it is the next
-thing to do.
-
-**Logging gap found:** `[block-ring]` only prints on a fault, so the instruction
-ladder is empty for a pure stall. The per-thread `[xp-t]` ladder and `[CB_COMPILE]`
-`top_rip` lines are what carry instruction-level context for hiccups today; a
-stall-triggered ring dump would need a FEX change.
-
-### 9.45 The multi-second frames are NOT residency: doorbell + CS contention (2026-11-28 11:48)
-
-`ml1414` (rate-limited commits, default 120 ms, `residency-commit-ms = 0` restores
-the old behaviour) reduced commits from 9 to 4 in a run and left fps at 34.9 with
-gpu 3.4 ms. The trace then rules residency out of the big stalls:
+**The decisive test for the next run.** `ml1420` resets `pso`/`tex`/`heap`/`ecl`
+on every present and reads them in the `dt >= 40 ms` hitch line, so the line for a
+300 ms frame carries *that frame's* CPU split:
 
 ```
-[perf] ml1406 autopsy #8 17:48:25.256: frame 2562.1ms gpu 5.1ms cpu-wait 0.1ms
-       | cmd 193746 draws 16917 cbs 1420 | residency +13/-11   <-- almost nothing added
-[perf] ml1140 hitch 17:48:51.962: frame 1195.6ms (gpu done 21.1ms, cpu-wait 0.2ms)
-[xp-api] CS contended 2041/s, wait 376.5 ms/s [<1ms 33 >=1ms 31]/s
-[srv-doorbell] 31908 passes/s, 947 socket+fd scans/s, 99 full scans/s,
-               45117 rung threads/s, 806 poll users
+[perf] ml1140 hitch HH:MM:SS.mmm: frame 406.6ms (gpu done this frame 0.8ms,
+       cpu-wait 0.0ms) | cpu pso X tex Y heap Z ecl W ms
 ```
 
-A 2.5 s frame that adds 13 resources, retires 1420 command buffers and waits 0.1 ms
-on the GPU is not a memory or GPU stall: the CPU was somewhere else. The two numbers
-that scale with it are **CS contention at 376 ms/s** and the **SRV doorbell ringing
-45,117 threads/s across 806 poll users** -- a thundering herd, with ~100 full scans/s
-on top.
+- If `pso + tex + heap + ecl` is most of the frame, the stall is ours and named:
+  PSO realisation, resource creation, placement-heap growth, or ExecuteCommandLists
+  replay. Heap growth already has a suspect (§9.32: 64 MB `newPlacementHeap` +
+  `mad_resident` under `heap_lock` in the allocating thread, 557 ms measured) and
+  `ml1415` prefetches spare heaps off-thread.
+- If all four are small, the time is in the game's own translated code and the
+  remaining candidates are the FEX translation storm (§9.30) and guest-side work,
+  not the D3D12 layer -- a different investigation, with the `[CB_COMPILE]` and
+  `[l1-miss]` counters as the instruments.
 
-So the next trace target, and it is generic (any multi-threaded Windows title pays it):
-the `srv-doorbell` ring/scan path in the server and the critical-section path that
-reports 376 ms/s of waiting. That is where the sub-second and multi-second frames
-live, not in residency.
+Either way the answer is one run, which is why the device being left to cool
+(`IsCharging 0`, skin 40 degC, 24 % charge at 00:25) was the right call rather
+than a fourth blind launch.
 
-### 9.46 ml1415 REVERTED: doorbell coalescing loses wakeups (2026-11-28 12:2x)
+### 9.35 `ml1430` verified on device, and the verdict: **88 % of hitch time is guest code, 0.4 % is the D3D12 layer** (2026-11-29 on-device)
 
-Attempt: `ios_wineserver_ring()` (build/wineserver/fd_ios.c) issued an `eventfd` write
-on every ring even when that thread's bit in `ios_srv_bell` was already set, so rings
-were coalesced -- OR the bit, and wake the service thread only if the bit was newly
-set. Reasoning at the time: the service loop drains every set bit each pass, so a
-duplicate ring needs no second wakeup.
-
-**It broke launch.** After the IPA with that change was installed the dock exited
-before any game window appeared, the doorbell rate collapsed from **45,117 rung
-threads/s to 125/s**, and the server reported:
+With §9.33's window fix in `Madeira-D3D12-v6` the census reports real windows for
+the first time. Device creation logs the contract explicitly:
 
 ```
-[srv-stuck] tid=0030 teb=0x71fffb0000 age=228401ms op=1 ... nhandles=2
-           h[0]=... type=Event ... state=LINKED Event manual=0 signaled=0
+[perf] ml1430 report window active: ml1108/ml1140 cover a real 5 s window (window clock decoupled from g_perf_t0)
+[perf] ml1108 5.0s: presents=69 (13.7 fps) cbs=416 gpu_busy=1620ms (32% of wall ...
+[perf] ml1140 frames 69: p50 59.3ms p99 261.1ms worst 261.1ms | >20ms 69 >33ms 69 >50ms 54
+[perf] ml1140 frames 93: p50 51.8ms p99 124.6ms worst 124.6ms | >20ms 93 >33ms 93 >50ms 59
 ```
 
-Threads parked on Events for 3.8 minutes. The bit alone does not make the service loop
-run: the wake is what drives it, so skipping the wake for an already-set bit strands
-any waiter whose ring raced a drain. The change is reverted (`git checkout --
-build/wineserver/fd_ios.c`, wineserver and IPA rebuilt and reinstalled).
+`frames 69/93`, and p50/p99/worst are three different numbers. Compare the broken
+form (§9.33) where every line read `frames 1` with all three identical.
 
-**Lesson for this file:** the doorbell's bell-word and its wake are not redundant
-signals. Any future attempt to cut the 45k rings/s must start from the wake path's
-consumer (what the service loop does per pass), not from the producer's dedupe.
+This run also carried `ml1420`, so every hitch line names that frame's CPU split.
+Across **704 hitch lines / 147.4 s of hitch frame time**:
 
-### 9.47 RESOLVED: the boot crash was the executable window, not FEX (2026-11-28 on-device)
+| where the frame went | time | share |
+| --- | --- | --- |
+| guest code (FEX-translated), by subtraction | **129.9 s** | **88.2 %** |
+| GPU (`gpu done this frame`) | 16.77 s | 11.4 % |
+| D3D12 layer (`pso`+`tex`+`heap`+`ecl`) | **0.63 s** | **0.42 %** |
+| blocked on Madeira fences (`cpu-wait`) | 0.09 s | 0.06 % |
 
-§9.35 filed `NOEXEC` at `0x70453ee737` as an open exception. It is now closed,
-and nothing in FEX or Wine was involved.
-
-**The backtrack matrix first.** Five releases, one variable (the `FEXCore`
-component), everything else held at `FH6-iOS-1.9` + `ml336-irmix` +
-`Madeira-D3D12-v1`:
-
-| FEX | outcome |
-|---|---|
-| `FH6-iOS-1.0` | `NOEXEC` at `0x70453ee737` |
-| `FH6-iOS-1.5` | survived the trampoline, then an L1-miss storm at `hottest_rip≈0x7071310020`, GPU idle |
-| `FH6-iOS-1.7` | same storm at `0x7076320020` |
-| `ml1338-compilstorm` | same storm at 10.9 M misses/s |
-| `ml1341-smccrc` | `NOEXEC` at `0x70453ee737` |
-
-Two failure modes, no release reaching the game. The pattern is not a code
-regression: both modes are downstream of *where* the protection's arena landed.
-The storm RIPs are `0x707…`, i.e. outside the image — the same walk-away-from-the-
-image that ends in the wrapped stub. **No FEX version was the differentiator.**
-
-**The mechanism.** The protection requests 16 MB of `PAGE_EXECUTE_READWRITE`
-with a hint at `image_end+16MB = 0x14c400000` and executes a `rel32` jump stub
-out of it, so the arena must be within ±2 GB of `0x140000000`. At
-`exe-window-mb = 192` the window is `[0x140000000,0x14c000000)` and the JIT pool
-occupies the band above it, so every near-image hint is refused. The hunt then
-walks up until its own displacement no longer fits, and the stub faults at
-`0x70453ee737`. This is exactly what `ml1306` guarded when it reserved the slot
-above the image; that guard lived in the base runtime and was lost in the revert
-to stock, which is why every rebuilt release reproduced the crash.
-
-**The fix, one line, no code:**
+Individual witnesses, worst first:
 
 ```
-exe-window-mb = 256      # GameConfigs/f19a86ea48b779e2.cfg
+frame 2377.5ms (gpu 17.2ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.2 ms
+frame 196.4ms  (gpu 17.9ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.2 ms
+frame  59.2ms  (gpu 17.1ms, cpu-wait 0.0ms) | cpu pso 0.0 tex 0.0 heap 0.0 ecl 0.6 ms
 ```
 
-`256` ends the window at `0x150000000`. The window is released in full when the
-fixed-base image claims its base — so it does not cost address space — and the
-pool is placed above `0x150000000` instead:
-`ml977: RX=[0x150000000,0x180000000)`. The band above image end is then
-genuinely free:
+**Conclusions, in order of consequence:**
+
+1. **The D3D12 runtime is exonerated.** `pso`, `tex`, `heap` and `ecl` are
+   together 0.42 % of hitch time, and on the 2.4 s frame all four are 0.0-0.2 ms.
+   No amount of D3D12 work will move this number. In particular the §9.32
+   texture-heap suspect (64 MB `newPlacementHeap` + `mad_resident` under
+   `heap_lock`) measured **0.0 ms** on every one of the 704 hitch frames in this
+   run, so that theory is retired for this configuration.
+2. **It is not GPU either** on almost any frame: ~17 ms of GPU against a 50-60 ms
+   p50 frame means the GPU idles while the CPU works, which is also why
+   `gpu_busy` reads only 18-35 % of wall.
+3. **The cost is the game's own translated code.** That is FEX, so the actionable
+   instruments are `[CB_COMPILE]`/`[l1-miss]`/`[rip-profile]`, not this layer.
+   This reframes §9.30's translation-storm finding as the main line of work
+   rather than a side explanation.
+4. One genuine GPU-side outlier exists: a single frame reported
+   `frame 4188.1ms (gpu done this frame 4181.8ms)`, i.e. a 4.19 s *GPU* stall.
+   That is a different failure (pipeline/shader work on the GPU) and is the only
+   frame in the run where the GPU, not the CPU, owned the frame.
+
+**Also measured, and worth recording because it contradicts an assumption:** the
+`1 / p50` relationship. p50 frames are 38.7-64.3 ms while fps windows read
+10.5-17.9. The frame budget during world streaming is ~50 ms, of which ~17 ms is
+GPU and ~33 ms guest CPU. Reaching 60 fps therefore needs the *guest CPU* side to
+fall below ~4 ms, which is a FEX problem, not a graphics one.
+
+### 9.36 Startup deadlock, and `env.FEX_DYNAMICL1CACHE` is the trigger (2026-11-29 on-device)
+
+Two configurations were tried back to back, identical except for one line:
+
+| `FEX_DYNAMICL1CACHE` | result |
+| --- | --- |
+| `1` | wedged during startup. `detach-wait: presents=3 running=1 elapsed=150s` / `presents=228 ... elapsed=180s`; ~12 threads parked 97-161 s on infinite waits (`[waiters] ... INF w0=0x3e/0x43`), `[cpu-split] ml1123 running samples=0`, `ml1111 RUNNING samples=0 (0% of all)`. |
+| `0` | reached Start Game, the save chooser, the Main Menu and streamed the world with P-cores active (`cores=P=630 E=935`). |
+
+The stalled threads sampled into x86 `lock cmpxchg [rcx+8], r8d`
+(`f0 44 0f b1 41 08`) at 11 % of samples, i.e. the SRW lock path. A stale dynamic
+L1 translation entry would execute exactly stale lock code, and the project
+already records that `FEX_DYNAMICL1CACHE=1` requires a matching LookupCache
+recommit fix and must not be carried onto a module that lacks it. This is a
+strong single-variable pointer, not a proof: it was not yet confirmed by swapping
+only the FEX module with the flag held constant.
+
+The device currently runs with `env.FEX_DYNAMICL1CACHE = 0`.
+
+### 9.37 An offline component install can be rejected by the app's state decoder (2026-11-29)
+
+`tools/local/wcp-install-offline.py` installs a `.wcp` with the app closed (no heat,
+no taps). It has one hard requirement that is easy to get wrong: a wcp
+`profile.json` names each mapping with **`target`**, while `state.json` names the
+same thing with **`dest`**. Copying `target` through produces a file that is
+valid JSON, looks right, and is refused wholesale:
 
 ```
-ml977: RELEASED the executable window to 0x140000000+0xb400000
-[exec-alloc] NtAllocateVirtualMemory #4 req_addr=0x14c400000 size=0x1001000   <- refused
-[exec-alloc] NtAllocateVirtualMemory #N req_addr=0x14d401000 size=0x1001000   <- granted
-[arena-progress] largest anon RWX alias 0x14d400000+0x1004000
-[set-ctx] ml946 req pc=0x14d400020 ... is_ec(frame.pc)=0
+[wcp] state.json decode failed (backed up to state.corrupt.json): The data couldn't be read because it is missing.
 ```
 
-Note the first hint is *still* refused: a host `malloc` lands at `0x14c400000`
-after the release. That is the point of the fix — with 76 MB free the hunt steps
-over one squatter instead of leaving the image entirely. With 192 MB there was
-nothing to step into.
+One such entry in a 31-component file is enough. Consequences observed: the app
+backs the file up and re-derives components from the directories, so explicit
+enabled/disabled choices are lost and a **different build than intended can run
+for a whole session** -- measured, a session ran `Madeira-D3D12-v4` while the
+tool reported v5 active. The installer now normalizes every layout entry to
+`{source, dest}` and validates the full component schema before pushing.
 
-**Result, same five-package stack as the backtrack:** `0` `NOEXEC`, `0`
-unhandled execute faults, fixed-map refusals `15` (the 192 MB runs logged
-thousands), Start Game accepted, and the intro cinematic at a steady 60 fps
-(`[perf] ml1140 frames 300: p50 16.7ms p99 16.9ms worst 17.0ms`; L1 misses
-~56 K/s, not the storm).
+### 9.38 Measured: the D3D12 worker cost is **~4 ms/frame, not the ~122 ms/frame** the goal names (2026-11-29 on-device)
 
-**What that run does not show, corrected 2026-11-28 21:30.** §9.47 was first
-written claiming "live 3D gameplay". The two screenshots from the run are the
-hangar intro cinematic, so the claim was withdrawn. The **world load is still
-open**: on the same stack the loading screen during initial setup stalls and
-the garage is rarely or never reached. The crash was masking a second problem
-rather than being the whole story, and this section now stops at "boots and
-plays the intro at 60 fps".
+The `ml1119` caller-thread line and the encode split have been in the build for
+many sessions; read over the whole in-world run (73 report windows, `D3D12-v6`,
+`FEX_DYNAMICL1CACHE=0`) they give the D3D12 layer's per-frame cost directly:
 
-**Why this was recoverable at all:** the crash is a *mapping geometry* property
-of the runtime, so it belongs in the per-game config, not in FEX. Any future
-"it will not boot after a rebuild" report should read `exe-window-mb` before
-bisecting components.
+| metric | median | min | max |
+| --- | --- | --- | --- |
+| frame time | 55.9 ms | 16.7 ms | 1329.7 ms |
+| `ExecuteCommandLists` (caller thread) | **0.35 ms** | 0.00 | 3.53 |
+| `Present` (caller thread) | 0.01 ms | 0.01 | 0.07 |
+| Metal encode calls (worker) | 2.19 ms | 0.03 | 3.60 |
+| encoder open+end (worker) | 2.65 ms | 0.10 | 4.15 |
+| encode calls per frame | 235 | 6 | 328 |
 
-**Cleanup shipped with it:** the 1.0–1.9 releases were partial (only the changed
-package was attached, and two components the stack needs existed only in a
-git-ignored `dist/`). `FH6-iOS-2.0` carries the complete four-package stack,
-`docs/CURRENT-STATE.md` states the install and the load-bearing keys, and
-`docs/README.md` indexes the log and the naming scheme.
+**D3D12 total ≈ 4.2 ms of a 102 ms mean frame (4.1 %).** The caller thread is
+essentially free (0.36 ms); the cost is 235 Metal encoders replayed at ~12 µs
+each. Whatever produced the ~122 ms/frame figure, it is not this build and not
+this path — a 122 ms D3D12 worker would be 30x every encode in the frame.
 
-### 9.48 The world load is reached, and then texture streaming stalls it (2026-11-28 on-device)
+Note the shape of the frame-time column: median 55.9 ms against a mean of
+102.2 ms. The mean is dominated by the tail, which is the §9.35 finding (88.2 %
+of hitch time is guest code) and not something the D3D12 layer can fix.
 
-Two facts, measured, that reset the priorities in §9.32 and §9.47.
+### 9.39 `FEX_DYNAMICL1CACHE=1` still fails on this build, but not with the storm (2026-11-29 on-device)
 
-**(1) The real memory ceiling is 6.0 GB, and the game is told 16 GB.**
+Re-tested against `ml1341` + `D3D12-v6`, one line changed from the working
+configuration:
+
+| `FEX_DYNAMICL1CACHE` | result |
+| --- | --- |
+| `0` | reaches the world, streams it, 73 report windows (§9.35). |
+| `1` | the early screens work (`Start Game`, the save chooser, the Main Menu all reached), then **Wine exits with code 0** during the world load. Peak L1-miss rate 1.86M/s — nowhere near the 10.9M/s storm of 2026-11-27, so this is a *different* failure, not a recurrence. |
+
+So the flag has at least two distinct failure modes on this build. `0` remains
+the only verified-working setting, and that is a standing performance cost: the
+dynamic L1 table is FEX's own cache-growth heuristic, so the configuration that
+works is running with a fixed-size L1.
+
+Two properties of the dynamic path that matter for whoever picks this up:
+
+1. **A size change does not rehash.** The table is addressed by
+   `Address & L1PointerMask`, so when the mask widens from `N-1` to `2N-1`
+   (or narrows back) up to half the resident entries sit at an index the lookup
+   path will never consult. This self-heals, because a miss re-adds the entry,
+   but it converts one resize into a burst of up to `CurrentL1Entries`
+   lookups — and the grow/shrink heuristics are hysteretic, so an operating
+   point near either threshold converts the burst into a steady cost.
+2. **The `[l1-miss]` top-RIP histogram cannot answer "which RIP" as built.**
+   It holds four slots, replaces them with the most recently seen distinct
+   misses, and therefore reports counts of ~65 out of the 1,048,576 misses
+   between prints (`top miss_rip[0]=0x7062e30000x41`). Those are "recent", not
+   "hottest" — the earlier reading that one RIP held ~all of the storm was
+   never something this instrument could demonstrate. Deciding the one-RIP vs
+   2MB-congruence question needs a real histogram (fixed slots that only give
+   way to a strictly larger count), not this.
+
+Also worth recording: `FEX_SMCCHECKS=full` is deliberate. §9.31's block-level SMC
+validation patch is what makes full mode correct *and* affordable for FH6; a
+cheaper mode is not a free win here and would trade correctness for the CPU time.
+
+### 9.40 A `.wcp` `environment` block does not reach the process: `[wcp] ... 0 environment entries` (2026-11-29)
+
+Every FEX package generated by `tools/wcp/make-fh6-wcp.sh` carries an
+`environment` object (`FEX_TSOENABLED`, `FEX_DYNAMICL1CACHE`, `FEX_MULTIBLOCK`,
+...). On device the loader reports, for the normal four enabled packages:
 
 ```
-ml993: memorystatus_control(GET_MEMLIMIT_PROPERTIES) unavailable (errno=1)
-ml992: os_proc_available_memory=6061 MB + phys_footprint=82 MB = 6144 MB
-       (hw.memsize says 11722 MB)
-ml992: clamping reported physical memory 11722 MB -> 6144 MB
+[wcp] cleared 6 stale link(s)
+[wcp] 4 enabled package(s): 4 links, 1 failed, 0 environment entries
 ```
 
-`totalphys = 16384` reports 16 GB to the guest while the process is killed at
-6144 MB. Run 8 died at `phys 5882 MB` the instant world load created nine 64 MB
-placement heaps (576 MB) in one second — 262 MB under the ceiling, then over it.
+**`0 environment entries`**: nothing from any package's `environment` block is
+applied. The env that actually takes effect is the app's own `madeira.cfg`
+(`env.FEX_*` lines), which is where every working override has really been
+coming from. This was found the hard way: `FEX_L1SHAPE=1` shipped in a package
+and never arrived, so the instrument stayed silent through a full in-world run
+until the key was added to `madeira.cfg` directly.
 
-Reporting the true number is **not** a viable fix yet: `totalphys = 8192` and
-`totalphys = 0` (clamped to 6144) both stalled at the splash instead, with
-`[promote] ... game presents +0 (STALLED)` while the wineserver link ticked at
-60.0 Hz, every thread at 0% CPU, one run without even creating its game window.
-Two runs, two different hang points, both before the title. `16384` remains the
-only value that reaches the title. The ceiling therefore has to be met by making
-the game *want* fewer bytes, not by reporting fewer.
+Consequences worth keeping in mind:
 
-**(2) The world is reached, and the stall is texture creation, not the GPU.**
+- Editing a package's `environment` and re-importing **cannot** change a setting.
+  Change `madeira.cfg` instead, or the app's Component UI.
+- Any past result attributed to a package's environment block is suspect; the
+  configuration that was measured may have differed from the one written down.
+- `4 links, 1 failed` is still unexplained (tracked as `one-failed-link`): one of
+  the four override links does not resolve. It has not been shown to produce a
+  mixed DLL set — the FEX override demonstrably takes effect, since swapping the
+  package changes FEX behaviour — but which link fails is not yet known.
 
-With the stack in `CURRENT-STATE.md` the run went dock → Start Game → Local Save
-→ Continue → **main menu over a rendered world → free roam at 60 fps** (60.0 fps,
-16.7 ms, `gpu_ms 10.8`, footprint 2328 MB). Then, while driving:
+### 9.41 The startup stall reproduces on the UNMODIFIED known-good stack — and it is the image window (2026-11-29)
 
-| t | Metal total | standalone textures | fps | gpu ms/frame |
-|---|---|---|---|---|
-| settled | 2413 MB | 276 (821 MB) | 60.0 | 10.8 |
-| +streaming | 4215 MB | 496 (**2014 MB**) | 49 → 24 → 12 | **2–8** |
-| stalled | 4215 MB | 496 (2014 MB) | 0.9–3 | 352–751 |
+After ~15 launches in an hour, FH6 stopped reaching `Start Game` at all. The
+important part is what was ruled out, because every one of these was a
+plausible cause:
 
-The decisive column is `gpu`: it is **2–8 ms** through the whole collapse. The
-GPU is not the bottleneck — frames are simply not being produced. What happens
-in the same window is 1.2 GB of new Metal textures and placement heaps growing
-to 960 MB, i.e. the streaming path creating textures synchronously on the path
-that gates the frame. `gpu 750 ms` only appears at the end, once the queue has
-backed up for another reason.
+| ruled out | evidence |
+| --- | --- |
+| the new FEX L1-shape instrument | the **unmodified** `ml1341` stack fails identically |
+| `FEX_DYNAMICL1CACHE` | it is `0`, the verified-working value |
+| heat / battery | 26 %, charging, skin 40 °C, `thermal-limited=0s` |
+| a mixed DLL set | all four overrides resolve correctly (below) |
+| stale wineserver sockets | a fresh `server-*` socket is created each boot |
+| the `environment` seed | the config is byte-identical to a run that reached the world (`diff` of the `madeira.cfg:` env dump shows no difference) |
 
-So §9.32's "557 ms hitch = synchronous texture-heap growth" was the same bug at
-low tide. The fix is the already-listed spare-heap pre-creation plus getting
-texture creation off the present thread — not a GPU-side change, and not a
-`tex-drop-mip` change (`tex-drop-mip = 2` was active for this whole run).
+**All four enabled packages do link correctly**, resolved on device:
 
-Footprint in the same window: 2328 → 4290 → 4804 → 5286 MB against the 6144 MB
-ceiling. Unaddressed, this run ends the same way run 8 did, about 800 MB later.
+| target | resolves to |
+| --- | --- |
+| `system32/xtajit64.dll` | `Components/ml1341-smccrc-fex-fex/.../libarm64ecfex.dll` |
+| `sysx64/d3d12.dll`, `sysx64/d3d12core.dll` | `Components/Madeira-D3D12-v6-pe-wine/...` |
+| `ntdll.dll` / `winemetal.dll` | the app bundle's own farms (the builtin package is staged via `WINEDLLPATH`, not linked) |
 
-### 9.49 The "presents=3 then dead" stall is a `COMCTL32.345` abort after JIT-pool exhaustion (2026-11-29)
+So `4 links, 1 failed` does **not** leave a mixed FEX/D3D12 set — the count is
+cosmetic as far as the runtime is concerned. (`env.MADEIRA_X64_IMAGE_NOCOPY`,
+`MADEIRA_CS_X64`, `MADEIRA_TLS_X64`, `MADEIRA_MEM_X64`, `MADEIRA_SRW_X64` are all
+set, and the pool does allocate: `Allocating 896MB JIT pool via debugger`,
+`jit-debugger attached=1`.)
 
-This is not §9.47's `NOEXEC` boot crash and does not reopen it. §9.47 is the
-protection arena walking away from the image; this is a process that *did* start,
-presented three frames, and then aborted. Same logs, different failure, and until
-now the second one was being explained as an image-window race. It is not.
+**What the failure actually looks like.** FH6 spawns
+(`[phase] spawn:...\forzahorizon6.exe t+9.217s`) and then never presents:
 
-**Order of events, from the capture:**
+```
+[arena-content] t=329.5s arena=0x14c400000: ... | image.text@0x1000: unreadable
+[promote] link ran 601 ticks in 10.0 s = 60.0 Hz ... | game presents +0 (STALLED 300.1 s)
+[xp-api] x64->EC 0/s ... | cpu=43 (thr 42)
+```
+
+`image.text@0x1000: unreadable`, `x64->EC 0/s`, 42 threads, ~half a core, zero
+presents for 300 s. The present link is healthy; the guest never executes.
+
+**The instruction-level evidence points at the fixed-base exe window.** With
+retire on, the fault lands inside the window that `NtUnmapViewOfSection` just
+released:
+
+```
+[jit-image-retire] unmapped=0x140000000 size=0xb3fd000 translations=1
+[vm-fault-wait] #8 a read fault at 0x142555060 of tid=016c teb=0x7090280000 waits for virtual_mutex
+ml988: NtUnmapViewOfSection(0x140000000) = 0
+[fault_rip] cnt=1 rip=0x142555060 pc=0x135e9db30 kr=1(INVALID_ADDRESS) entryprot=3 nowprot=3
+ml988: gen 1's image retired; 0x140000000+0xb400000 HELD PROT_NONE (no-overwrite) -- HELD_NOT_READY
+[mach_exc] UNHANDLED #1 pc=0x135e9db30 addr=0x142555060 x18=0x0 type=1
+[mach_exc]   [pool-ledger] addr=0x142555060 : OUTSIDE pool (rw=0x701ca50000 rx=0x150000000 size=0x30000000)
+[rsp-trunc] x28=0x7c7ec02180 guest_rip=0x142555060 rsp=0x70934cd330
+[rsp-trunc]   x86 @rip UNREADABLE
+```
+
+The faulting address equals the guest RIP, and `x86 @rip UNREADABLE`: a thread
+tried to translate guest code at `0x142555060` after that page had become
+`PROT_NONE`, waited on `virtual_mutex`, and the handler declined to adopt it
+(`x18=0`, address outside the pool ledger). `ios_exe_win_mark_ready`'s own
+comment concedes this barrier "is NOT a proof that every native thread of that
+process has stopped", so a sibling executing in the old window is expected to
+race it.
+
+`MADEIRA_NO_IMAGE_RETIRE=1` removes that path but does **not** fix the boot: it
+trades it for a different unhandled AV
+(`pc=0x19704830c addr=0xf000348018b4810`, an x86 access to a nonsense pointer)
+and still never presents. So the image-retire race is *a* defect on this path,
+not the whole of it.
+
+**JIT is the other half of the blocker, and it is separate.** On a retry where
+attempt 1 misses the library, attempt 2 reaches the UI and then
+`Madeira reports JIT is unavailable` — the behaviour the operator described as
+"when Madeira opens and after a while of sitting there, it loses JIT". Restarting
+both apps on retry (see the harness fix) is necessary but not sufficient.
+
+### 9.42 CORRECTION: the "startup stall" is a `COMCTL32.345` abort reached after JIT-pool exhaustion (§9.41's image race is downstream, not the cause)
+
+§9.41 concluded the fixed-base image window was the cause. That was wrong, and
+this supersedes it. The window retire is real, but it happens *after* the process
+has already decided to exit — it is teardown noise, not the trigger. The evidence
+in the same logs, in order:
 
 ```
 [CB_SUMMARY] ... Present #1, Present #2, Present #3      <- exactly the 3 presents
 [jit-pool] EXHAUSTED (image 0x71dcba0000+0xa0000): want=0xa4000
-           bump=0x2dfd8000/0x30000000 tail_resv=0x2000000 freelist=0
+           bump=0x2dfd8000/0x30000000 tail_resv=0x2000000 freelist=0 — FAILING the load
 [jit-pool] L"...\sysx64\windows.gaming.input.dll": no JIT-pool copy for executable
            section .text -- the load fails with STATUS_NO_MEMORY
 wine: Call from 000000017748A724 to unimplemented function COMCTL32.dll.345, aborting
-[std-handles] ... at-terminate peb=0x104af0000
-[srv-kill] kill_thread tid=00f0 pid=00ec violent=1
-[xp] +24.20 cpu=472 (thr 348)   ->   +24.45 cpu=33 (thr 32)
+[std-handles] ml662 at-terminate peb=0x104af0000
+[srv-kill] kill_thread tid=00f0 pid=00ec violent=1      <- 316 threads, 250 ms
 ```
 
-So: pool fills to 736 MB of 768 MB → `windows.gaming.input.dll` (the gamepad API)
-cannot get a pool copy → FH6 takes an error path that calls `COMCTL32.dll.345` →
-Wine **aborts** the process → exit code 1 → 316 threads torn down in 250 ms, and
-*that* is where the image window retires and the orphaned thread faults.
+**Causal chain:**
 
-**`COMCTL32.345` is `TaskDialogIndirect`**, and it is missing from the base
-comctl32: `dlls/comctl32/comctl32.spec` has 71 entries and no ordinal 345, while
-`dlls/comctl32_v6/comctl32_v6.spec:65` defines
-`345 stdcall -ordinal TaskDialogIndirect(ptr ptr ptr ptr)`. The game loaded the
-base one, so an error *dialog* — a UI-only API — kills the process.
+1. The JIT pool fills to **736 MB of 768 MB** (`bump=0x2dfd8000/0x30000000`,
+   `freelist=0`) within ~24 s.
+2. `windows.gaming.input.dll` — the gamepad API — cannot get a pool copy and its
+   load fails with `STATUS_NO_MEMORY`.
+3. FH6 takes an error path that calls **`COMCTL32.dll.345`**, which is
+   `TaskDialogIndirect`. The base `dlls/comctl32/comctl32.spec` has 71 entries and
+   no ordinal 345; only `dlls/comctl32_v6/comctl32_v6.spec:65` defines it
+   (`345 stdcall -ordinal TaskDialogIndirect(ptr ptr ptr ptr)`). The process loaded
+   the base comctl32, so the call is unimplemented.
+4. Wine's unimplemented-function path **aborts the process**. Exit code 1.
+5. ~316 threads are torn down in 250 ms (`cpu=472 (thr 348)` at +24.20 s →
+   `cpu=33 (thr 32)` at +24.45 s). The main image is unmapped as part of that
+   teardown, which is where §9.41's `HELD NOT_READY` fault appears.
 
-**Separated from coincidence.** Two candidates were tested and rejected:
+**How this was separated from coincidence.** Two candidate causes were tested and
+rejected:
 
-- `GraphicsCommandList QueryInterface refused: {5b2662fb-…}` is the last D3D12
-  line before the abort and looks causal. It appears **21 times in the run that
-  reached the world** and 16 times here. Routine noise.
-- The abort appears **once** here and **never** in the working run.
+- `GraphicsCommandList QueryInterface refused: {5b2662fb-...}` is the last D3D12
+  line before the abort, and looks causal. It is not: it appears **21 times in
+  the run that reached the world** (77 report windows) and 16 times here. It is
+  routine noise from the vendor-extension query.
+- The abort itself appears **exactly once** in the failing run and **never** in
+  the working run.
 
-Pool *size* is not the differentiator either: every run allocates the same
-`Allocating 896MB JIT pool`, and only the failing one consumes it (`bump=` is
-absent from the working run).
+**JIT-pool exhaustion is the differentiator**, not the pool's size: every run
+allocates the same `Allocating 896MB JIT pool`, and the working run never prints
+`bump=`. The failing run consumes 736 MB by t+24 s. Note `env.MADEIRA_X64_IMAGE_NOCOPY=0`
+is in both configs, so x64 images are taking pool copies.
 
-**What the exhaustion costs, in the order it appears** (`freelist=0` throughout):
+So there are two defects, in priority order:
+
+1. **Pool consumption** — the primary. Until a 184 MB guest plus its DLLs fits,
+   `windows.gaming.input.dll` fails and the game has no gamepad, which is
+   unplayable even if it survived.
+2. **`COMCTL32.345` aborts the process** — a UI-only API. Wine's abort is
+   catastrophic for a shipping title; a missing task dialog should degrade to a
+   failure return, not take the process down. Fixing this alone stops the abort
+   but does **not** restore gamepad input, so it is defence, not the cure.
+
+### 9.43 The pool is being spent on JIT copies of pure-x64 images — `MADEIRA_X64_IMAGE_NOCOPY` is the lever, and it is off
+
+`build/ntdll-unix/virtual_ios.c:19146` documents the mechanism:
+
+> Every image an x64 pseudo-process loads is copied into the JIT pool, pure x64
+> ones included: GTA V Enhanced build 422 (2026-10-07 07:59) carried 454 MiB of
+> such copies in the 889 MiB span (libcef.dll 239.7, the game exe …)
+
+`MADEIRA_X64_IMAGE_NOCOPY=1` gives a **pure-x64 image no pool copy at all** — its
+code stays host data and the emulator runs it at the PE VA. It defaults **off**,
+and FH6's `madeira.cfg` carries `env.MADEIRA_X64_IMAGE_NOCOPY=0`.
+
+FH6 is x64 (`[Wine child] 64-bit image ... machine=0x8664`), so a 184 MB exe plus
+every DLL it loads is being copied into the pool. That is the 736 MB, and it is
+what starves the later loads. Nothing in this campaign records ever deciding `=0`
+was needed for FH6 — the only two mentions of the key in the doc are this section
+and §9.42 — so it looks like an inherited default, not a finding.
+
+**What the exhaustion costs, in the order it appears** (all with
+`freelist=0`, `tail_resv=0x2000000`, `bump` climbing to `0x2dfd8000`):
 
 | image | want | consequence |
 | --- | --- | --- |
-| `amd_fidelityfx_upscaler_dx12.dll` | 21.8 MB | FH6 loses its FSR upscaler — a performance loss independent of the abort |
+| `amd_fidelityfx_upscaler_dx12.dll` | 0x1558000 (21.8 MB) | **FH6 loses its FSR upscaler.** A direct performance/quality loss, independent of the boot failure. |
 | `mfreadwrite.dll` | 0xa4000 | media stack missing |
-| `windows.gaming.input.dll` | 0xa4000 | no gamepad API → the `COMCTL32.345` path |
+| `windows.gaming.input.dll` | 0xa4000 | **no gamepad API** → the COMCTL32.345 abort of §9.42 |
 
-**Why the pool is full: it is holding copies of pure-x64 images.**
-`build/ntdll-unix/virtual_ios.c:19146` states that *every* image an x64
-pseudo-process loads is copied into the pool, pure-x64 ones included (GTA V
-carried 454 MiB of such copies). FH6 is x64, so its 184 MB exe plus every DLL is
-copied. `MADEIRA_X64_IMAGE_NOCOPY=1` skips those copies and defaults **off**;
-FH6's config carries `=0` and nothing in this campaign records deciding that.
+There is a tail-reuse path that recovers *later*
+(`[jit-pool] tail REUSE rx=0x13e9b8000 size=0x400000 ... [pool-low] region C`), so
+the ceiling is not absolute — it is reached and then partly worked around, which
+is exactly the kind of intermittent behaviour that makes a boot sometimes reach
+the menu and sometimes not.
 
-**Next experiment (needs the device):** set `env.MADEIRA_X64_IMAGE_NOCOPY = 1` in
-`madeira.cfg` — not in a package, whose `environment` block is inert (§9.40) —
-and change nothing else. Success, in order: no `[jit-pool] EXHAUSTED` lines; both
-`windows.gaming.input.dll` and `amd_fidelityfx_upscaler_dx12.dll` load; the game
-passes `Start Game` into the world. If it boots but faults on self-modifying
-code, NOCOPY is wrong for FH6 and the pool must be raised instead — either
-outcome is decisive.
+**Next experiment (needs the device powered):** set
+`env.MADEIRA_X64_IMAGE_NOCOPY = 1` in `madeira.cfg` — *not* in a package, since
+package `environment` blocks are inert (§9.40) — and change nothing else. Success
+criteria, in order:
 
-**Instrumentation added (ml1435, `eb777f81`).** `[jit-pool] EXHAUSTED` said which
-load failed and `[pool-capacity]` said how much was free, but nothing named what
-*had* filled the pool — the copy line is `ERR(...)`-level and `WINEDEBUG=-all`
-filters it, which is why this breakdown could not be computed from the capture.
-The exhaustion path now dumps cumulative pool bytes per module (top 8). Build:
-ntdll-unix 41/41; host checks 296 passed, 2 pre-existing environmental failures.
+1. no `[jit-pool] EXHAUSTED` lines at all;
+2. `windows.gaming.input.dll` and `amd_fidelityfx_upscaler_dx12.dll` both load;
+3. the game passes `Start Game` and reaches the world.
 
-### 9.50 The pool is at 96-100% in EVERY session, and the config path is the guest container (2026-11-29)
+If it boots but misbehaves (self-modifying code faults), the fallback is to keep
+NOCOPY off and raise the pool instead; if it fails to start at all, NOCOPY is
+incompatible with FH6 and that becomes the recorded finding. Either outcome is
+decisive, which is why this is worth the next run.
 
-Two results, both computed offline from logs already captured — no device needed.
+Note the per-image accounting could not be computed from the captured logs: the
+copy line is `ERR(...)`-level and `WINEDEBUG=-all` filters it. If the next run
+needs the breakdown, log at a level that survives, or read `used 0x…/0x…` from it.
 
-**1. Pool attribution (§9.49's open question, answered.)** The
-`[jit-pool] image … used=X/budget` lines survive `WINEDEBUG=-all`, unlike the
-per-image copy line, so the breakdown §9.49 called uncomputable *is* computable:
+### 9.44 CORRECTION: there are two config layers, `[game-cfg]` wins, and the NOCOPY value §9.43 prescribed is NOT the one the runtime used
 
-| | working run (77 windows) | failing run |
+§9.43 ended with "set `env.MADEIRA_X64_IMAGE_NOCOPY = 1` in `madeira.cfg`". That
+instruction is unsafe and is withdrawn: the value the runtime actually used does
+not come from the file that can be read on the device, so editing it may change
+nothing.
+
+**Verified: two layers, and the second wins.** The same run echoes both, in this
+order, and the allocation proves which took effect:
+
+| source | pool | exe-window-mb | X64_IMAGE_NOCOPY |
+| --- | --- | --- | --- |
+| `madeira.cfg` (log line 54) | `512` | — | `0` |
+| `[game-cfg]` (log line 57) | `896` | `256` | — |
+| actually allocated | **896 MB** | | |
+
+So `[game-cfg]` — a library game's own lines, exported as `MADEIRA_CFG_GAME`
+(`app/Madeira/MadeiraConfig.swift:92`) — overrides `madeira.cfg`, both for
+`env.NAME` and for plain keys. That also corroborates §9.47 from the other side:
+the `exe-window-mb = 256` that fix prescribes arrives through this layer.
+
+**Not verified, and the reason for the correction.** `Documents/madeira.cfg` as
+pulled from the device today says `pool = 512`, `swap-images = 0`,
+`env.MADEIRA_X64_IMAGE_NOCOPY = 1`. The run of 2026-11-29 03:22 echoed
+`pool = 512` (agrees), `swap-images = 1` and `NOCOPY = 0` (both disagree). The
+file has no duplicate keys, and the pull is reproducible, so this is not a parser
+quirk or a flaky transfer:
+
+- the operative `madeira.cfg` is **not** the file reachable at
+  `Documents/madeira.cfg`, or
+- that file changed after the run (its mtime, Nov 27 01:05, argues against it).
+
+Either way, the claim in §9.43 that FH6 runs with `NOCOPY = 0` "and nothing records
+deciding that" is not proven. The effective value was 0; **which file set it is
+unknown.** Editing `Documents/madeira.cfg` to 1 would therefore be a no-op at best.
+
+**What to do first, before any experiment.** Identify the config the runtime
+reads, then change that. Two concrete routes, both cheap:
+
+1. Log the resolved path. `MADEIRA_CFG_GAME` and the `madeira.cfg` path are not
+   printed anywhere in the capture, which is why this could not be answered from
+   the log. Print both once at startup.
+2. Set the value in *both* layers (the per-game file under
+   `GameConfigs/<hash>.cfg` and `Documents/madeira.cfg`) so precedence cannot
+   matter, and confirm the `[game-cfg]`/`madeira.cfg` echo shows `NOCOPY=1`
+   before reading any gameplay result.
+
+Route 2 is faster and cannot be fooled by precedence; route 1 is what stops this
+class of confusion recurring. Do 2 to get the answer, 1 to keep it.
+
+### 9.45 The JIT pool is not "sometimes" exhausted — it runs at 96-100% in every successful session, and the top six images own half of it
+
+Computed offline from the `[jit-pool] image … used=X/budget` lines, which unlike
+the per-image copy line survive `WINEDEBUG=-all`. This is the attribution §9.42
+wanted and ml1435 automates:
+
+| | working run (`l1off`, 77 report windows) | failing run (`good`) |
 | --- | --- | --- |
-| named copies | 742 MiB / 138 modules | 712 MiB / 129 modules |
-| final `used` | **765 / 768 MiB = 99.6%** | 736 MiB → refused |
+| named copies | 742 MiB over 138 modules | 712 MiB over 129 modules |
+| final `used` | **765 / 768 MiB = 99.6%** | 736 MiB = 95.8%, then refused |
+| result | reached the world | `COMCTL32.345` abort |
 
-| image | bytes | share |
+Consumers, identical at the top of both runs:
+
+| image | pool bytes | share |
 | --- | --- | --- |
 | `forzahorizon6.exe` | **180.0 MiB** | 23% |
-| `libxess.dll` (XeSS) | **74.2 MiB** | 9.7% |
+| `libxess.dll` | **74.2 MiB** | 9.7% |
 | `shell32.dll` | 56.2 MiB | 7.3% |
 | `steamclient64.dll` | 49.5 MiB | 6.4% |
 | `video64.dll` | 26.4 MiB | 3.4% |
-| `amd_fidelityfx_upscaler_dx12.dll` (FSR) | 21.3 MiB | 2.8% |
+| `amd_fidelityfx_upscaler_dx12.dll` | 21.3 MiB | 2.8% |
+| `kernelbase.dll` | 17.4 MiB | 2.3% |
+| `user32.dll` | 12.2 MiB | 1.6% |
 
-Top six = **407 MiB, 53% of the pool.**
+The top six are **407 MiB — 53% of the pool.**
 
-**The successful session had 3 MiB spare.** That is the whole story of "sometimes
-it boots": the two runs differ by a ~26 MiB swing in which images win the load
-race. It also means:
+**The finding that matters: the successful session was 3 MiB from death.** This
+is not a tight-but-fine budget; it is a coin flip. The failing run and the working
+run differ by a ~26 MiB swing in which images load late, which is exactly the
+run-to-run flakiness reported as "sometimes it boots, sometimes it stalls". Two
+consequences:
 
-- `COMCTL32.345` (§9.49) is the *symptom* of the last loader losing the race, not
-  an independent bug.
-- **FH6 loads both upscalers** (XeSS 74 + FSR 21 = 95 MiB). FSR loaded in the
-  working run and not in the failing one, so **FPS results are not comparable
-  between runs unless the loaded upscaler is recorded.** Any hitch measurement
-  without that context is measuring a different configuration.
-- Steam costs **~76 MiB** (`steamclient64` + `video64`) — larger than the entire
-  margin the working run had. A concrete target that is not a runtime change.
+1. The `COMCTL32.345` abort (§9.42) is the *symptom* of the last loader losing
+   that race, not an independent defect.
+2. Nothing else in the runtime can be tuned meaningfully while a 768 MiB pool
+   holds 742 MiB of image copies. The ceiling is the constraint.
 
-**2. The config path (§9.49's "next experiment" was pointing at the wrong file).**
-Madeira runs as a guest inside LiveContainer, so there are two `Documents` trees:
+**FH6 loads two upscalers.** `libxess.dll` (Intel XeSS, 74.2 MiB) *and*
+`amd_fidelityfx_upscaler_dx12.dll` (FSR, 21.3 MiB) — 95.5 MiB between them. In the
+failing run FSR lost the race and did not load at all
+(`no JIT-pool copy for executable section .text`); in the working run it did
+(`image 0x71db9a0000+0x1552000 … used=0x2f3e2000/0x30000000`). So the FSR
+availability is itself a coin flip, which means *frame-time results are not
+comparable between runs* unless the upscaler that loaded is recorded. Any hitch or
+FPS claim needs that context or it is measuring a different configuration.
+
+**Steam costs ~76 MiB of the ceiling** (`steamclient64.dll` 49.5 +
+`video64.dll` 26.4). That is a concrete, plausible saving if the overlay and the
+Steam video pipeline can be slimmed without breaking FH6's Steam licensing — and
+it is larger than the entire margin the working run had spare.
+
+### 9.46 CORRECTION to §9.44: the config is findable — I read LiveContainer's `Documents`, not the guest Madeira's
+
+§9.44 said the operative config could not be located and withdrew the NOCOPY
+instruction. The file *is* locatable; §9.44 simply read the wrong container, and
+the withdrawal is itself withdrawn.
+
+**Madeira runs as a guest inside LiveContainer**, so there are two `Documents`
+trees and only the inner one belongs to the runtime:
 
 ```
-Documents/                                              <- LiveContainer's own; irrelevant
+Documents/                                              <- LiveContainer's own
 Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/
     Documents/madeira.cfg                               <- the one the runtime reads
     Library/Application Support/GameConfigs/<hash>.cfg  <- per-game lines (MADEIRA_CFG_GAME)
 ```
 
-Corroborated two ways: the per-game file under that container returns
-`exe-window-mb = 256`, matching `good.log`'s `[game-cfg]` echo; and the working run
-prints `[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=0`, confirming 0 is what the
-runtime saw (the outer `Documents/madeira.cfg` says 1, which is why editing it
-would have been a no-op).
+The container id is `EDAFB512-48D7-4839-98DA-E66816D6174E`. §9.44 pulled
+`Documents/madeira.cfg` — the outer one — and treated its disagreement with the
+runtime's echo as evidence that the file was unfindable. That was my error: the
+key that disagreed (`env.MADEIRA_X64_IMAGE_NOCOPY = 1`) simply belongs to a file
+the runtime never opens.
 
-**So the NOCOPY experiment stands, with the path corrected** — and given the 3 MiB
-margin, skipping the 180 MiB main-exe copy is the highest-value single change
-available. Verify `[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=1` in the log
-before reading any gameplay result.
+**Why the path is trustworthy:** the per-game file under that same container path
+was read directly in the session log — it returns `exe-window-mb = 256` and
+`totalphys = 8192`, and `good.log`'s `[game-cfg]` echo independently reports
+`exe-window-mb=256`. Content and path corroborate each other. The `totalphys` line
+was written at 03:38, *after* `good.log` (03:22) echoed `totalphys=16384`, so that
+apparent contradiction is just ordering.
 
-**Where this stopped:** the device was unreachable at the RSD layer, so
-`pymobiledevice3 diagnostics restart` was issued; it left the device off the USB
-bus at the unlock screen, which needs a physical passcode entry before any on-device
-work can resume.
+**Independently confirmed:** the working run prints
+`[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=0`, so 0 is what the runtime saw —
+consistent with the outer file being irrelevant.
 
-Upstream: `willfaust/Madeira#639` (pool exhaustion names its top consumers).
+**So the NOCOPY experiment of §9.43 stands, with the path corrected.** Edit
+`Documents/Data/Application/EDAFB512-48D7-4839-98DA-E66816D6174E/Documents/madeira.cfg`,
+not `Documents/madeira.cfg`, and set the same value in the container's
+`GameConfigs/<hash>.cfg` so the `[game-cfg]` layer cannot disagree. Confirm
+`[madeira-env] ml1062 MADEIRA_X64_IMAGE_NOCOPY=1` in the next log before reading
+any gameplay result — that single line is the check §9.44 said was missing.
 
-### 9.51 CORRECTION: D3D12 is ~16-22 ms/frame, not 4.2 — the frame is CPU-bound with the GPU idle 75% (2026-11-29)
+Given §9.45 (the pool is at 99.6% with 3 MiB spare), skipping the 180 MiB main-exe
+copy and the DLL copies is the highest-value single change available.
 
-§9.50 said the pool was the binding constraint for *booting*. It is not the FPS
-constraint, and §9.38's D3D12 number was too low by 4x. Both come from the run that
-reached the world (`l1off`, 77 windows), which is the only session whose frame
-numbers are trustworthy — §9.38 measured on a 102 ms mean frame that included load
-hitches.
+### 9.47 CORRECTION to §9.38: the D3D12 layer is ~16-22 ms/frame, not 4.2 ms — and the frame is CPU-bound with the GPU idle 75%
+
+§9.38 concluded the D3D12 worker was ~4.2 ms/frame and therefore exonerated. That
+figure measured only the caller's Metal encode calls and encoder open+end. It
+omitted the replay path and the submission worker entirely. The full census, taken
+from the run that actually reached the world (`l1off`, 77 report windows):
 
 ```
-ml1108 5.1s: presents=53 (10.3 fps) gpu_busy=1309ms (25% of wall)
-             cpu_blocked_in_retire=2ms (0%) per-frame: gpu 24.7ms wait 0.0ms
-encode split:  Metal encode 3.07 ms (243 calls @ 12.6 us), encoder open+end 2.99 ms (235 encoders)
-replay split:  draw 4.99 ms (2464 draws), dispatch 0.89, copy 0.58, indirect 0.08, batch open 0.09
-ml1120 async:  worker busy 12.29 ms (15.3 jobs), list Reset waits 9.47 ms (3.5)
-ml1140 frames 53: p50 43.7ms p99 2377.5ms | >20ms 53, >33ms 38, >50ms 19
+[perf] ml1108 5.1s: presents=53 (10.3 fps) cbs=326 gpu_busy=1309ms (25% of wall)
+                    cpu_blocked_in_retire=2ms (0%) per-frame: gpu 24.7ms wait 0.0ms
+[perf] ml1119 caller thread per frame: ExecuteCommandLists 0.39 ms, Present 0.01 ms (frame 97.0 ms)
+[perf] encode split per frame: Metal encode calls 3.07 ms (243 calls, 12.6 us each),
+                    encoder open+end 2.99 ms (235 encoders)
+[perf] replay split per frame: lock wait 0.01 prebuild 0.00 batch open 0.09 draw 4.99 ms (2464)
+                    indirect 0.08 dispatch 0.89 copy 0.58
+[perf] ml1120 async per frame: worker busy 12.29 ms (15.3 jobs), list Reset waits 9.47 ms (3.5)
+[perf] ml1140 frames 53: p50 43.7ms p99 2377.5ms | >20ms 53 >33ms 38 >50ms 19
 ```
 
-| component | ms/frame | in §9.38? |
+**Corrected per-frame CPU cost of the D3D12 layer:**
+
+| component | ms/frame | was it in §9.38? |
 | --- | --- | --- |
-| Metal encode calls | 3.07 | yes |
-| encoder open+end | 2.99 | yes |
-| replay: draw (2464) | 4.99 | **no** |
+| Metal encode calls (243 @ 12.6 us) | 3.07 | yes |
+| encoder open+end (235 encoders) | 2.99 | yes |
+| replay: draw (2464 draws) | 4.99 | **no** |
 | replay: dispatch/copy/indirect/batch | 1.64 | **no** |
 | **list Reset waits (blocking)** | **9.47** | **no** |
-| total | **~22** | said 4.2 |
+| total | **~22** | §9.38 said 4.2 |
 
-`wait 0.0ms`, `cpu_blocked_in_retire 0%`, and `gpu_busy 25% of wall` mean the game
-never blocks on the GPU and the GPU is idle three quarters of the time. The frame
-is CPU-bound and D3D12 is a large part of it.
+`wait 0.0ms` and `cpu_blocked_in_retire=2ms (0%)` mean the game never blocks on the
+GPU, and `gpu_busy` is **25% of wall** — the GPU is idle three quarters of the
+time. So this is a straight CPU-bound frame, and D3D12 is a substantial part of it
+rather than 4% of it.
 
-**The headline stall: `list Reset waits` 7-11 ms every frame**, flat across the
-whole run (9.58, 8.82, 8.10, 9.20, 10.86, 10.72, 9.63, 8.92, 9.42, 7.10) — no
-trend, so structural rather than warm-up or leak. Cause, from the list struct:
+**The single most suspicious item is `list Reset waits` at 7-11 ms every frame**,
+stable across the whole run (9.58, 8.82, 8.10, 9.20, 10.86, 10.72, 9.63, 8.92,
+9.42, 7.10 — no trend, so it is structural, not a warm-up or a leak). The cause is
+in the list struct:
 
-```c
+```
 volatile LONG inflight;   /* ml1120: submission-worker jobs still holding this list; Reset waits for 0 */
 ```
 
-The caller's `Reset` blocks until the submission worker finishes replaying that
-list's previous contents. **The worker is not saturated** — 15.3 jobs at 0.8 ms is
-12.29 ms of a 43-55 ms frame. So this is a buffering-depth problem (the caller is
-forced to reuse an in-flight list), not a throughput problem. That distinction
-decides the fix: more list backing / deeper buffering, *not* a faster worker.
-`async-present-ahead` (default 1, max 3) is **not** the lever — the constraint is
-per-list `inflight`, not the present count.
+The caller resets a command list, and the reset blocks until the submission worker
+has finished replaying that list's previous contents. Note the worker is **not**
+saturated: 15.3 jobs at 0.8 ms is 12.29 ms of a 43-55 ms frame, so it has idle
+capacity. The stall is therefore a **buffering-depth** problem — the caller is
+forced to reuse a list that is still in flight — not a throughput problem. That
+matters, because it means the fix is more list backing / deeper buffering rather
+than making the worker faster, and `async-present-ahead` (default 1, capped 3) is
+*not* the lever: the constraint is per-list `inflight`, not the present count.
 
-**Secondary, and the fastest real win:** 2464 draws and 235 Metal encoders per
-frame. Batching already works (3223 chains in 236 calls = 13.7/call, only 7 lost to
-`arena full`), so the cost is encoder count itself: 235 open/end pairs at 12.6 us =
-3 ms. Cutting encoders and draws attacks ~8 ms of the 22.
+**Secondary, and large for a short-term win:** 2464 draws and 235 Metal encoders
+per frame is pathological. Batching is already working (3223 chains sent in 236
+calls = 13.7 per call, only 7 lost to `arena full`), so the cost is the sheer
+encoders-per-frame — 235 open/end pairs at 12.6 us is 3 ms by itself. Reducing
+encoder count and draw count attacks ~8 ms of the 22 without touching the worker.
 
-**Where the FPS work goes from here.** Not to the image pool (§9.50 — that gates
-booting, and FEX code buffers live in their own 278 MB region C, so freeing image
-copies does not speed up FEX). The two live targets are:
+**Caveat that matters for every future measurement:** these numbers come from a
+session that reached the world, so they are the reliable ones. §9.38's 4.2 ms was
+measured on a 102 ms mean frame that included load hitches, which is how it
+concluded 4.1%.
 
-1. the 9.47 ms/frame `Reset` stall (buffering depth), and
-2. encoder and draw count (~8 ms).
-
-Both are measurable from the `[perf] ml1119/ml1120/encode-split/replay-split` lines
-with no device attached, so a change can be evaluated against this table before
-spending a boot.
-
-**Refinement, after computing the median instead of one window.** The block above
-is the heaviest window in that run. Across all 73 windows:
+Computed over all 73 windows of that run by `tools/local/fh6-hitch-summary.py`
+(the median, not one sample — the layer cost moves with what a frame draws):
 
 ```
 D3D12 layer CPU per frame (median of 73 windows): 18.9 ms
@@ -4466,19 +4446,17 @@ D3D12 layer CPU per frame (median of 73 windows): 18.9 ms
   GPU busy median 19% of wall -> CPU-bound
 ```
 
-So over the run the largest single component is **replay at 8.5 ms**, with reset
-waits at 5.5 — the 9.47 ms reset figure belongs to the heavy window, not the norm.
-Both are real; the actionable target depends on which frame is being fixed (a
-typical frame: replay; a hitch frame: reset waits).
+So the corrected figure is **18.9 ms median, not 4.2**, and the largest single
+component over the run is **replay at 8.5 ms**, with reset waits at 5.5. The block
+quoted above (draw 2464, reset waits 9.47) is the heaviest window; both numbers
+are real and the tool now prints the distribution's midpoint so a single heavy
+window cannot be mistaken for the norm.
 
-This is now produced automatically by `tools/local/fh6-hitch-summary.py` rather
-than hand-derived, with `tests/host/check-hitch-layer-cost.py` pinning that the
-reported total contains all four components — mutation-tested by reverting the
-tool to encode-only, which fails 3 checks. That check exists specifically because
-the encode-only view is what produced 9.38's 4.2 ms.
+### 9.48 Per-item replay split: draws dominate the total, barriers dominate per call (2026-11-29, offline from the `l1off` run)
 
-**Per-item replay split — draws by total, barriers per call.** Median over all 73
-windows of the world-reaching run:
+§9.47 established the layer's cost but treated "replay" as one number. The
+`replay split` line already breaks it down per item; run over all 73 windows of
+the run that reached the world (median of each item):
 
 | item | ms/frame | calls | µs/call |
 |---|---|---|---|
@@ -4491,64 +4469,129 @@ windows of the world-reaching run:
 | targets | 0.26 | 198 | 1.31 |
 | **total** | **7.30** | | |
 
-Draws are the largest total by count; barriers, `list end` and dispatch are the
-most expensive per call. Those three (5.4 ms/frame over 417 calls) are **encoder
-turnover** — in `fence-chain=6`, which this run used, a barrier ends an open
-compute/blit encoder or closes an unsynced render pass, and each end joins the
-fence set. Bookkeeping is not the problem: `state` costs 37 ns a call, so a draw is
-~57× a state set.
+Two facts follow, and they point in different directions:
 
-Batching is already good and is not the lever: `2884 chains sent in 235 calls` per
-frame (12.3 chains/call, none sent alone) with 60 % of state sets deduped
-(`18984 of 31752`). Autopsy counters agree on the shape — 13.8 draws and 15.0
-barriers per command buffer, fence waits on 0.76 of them — so barrier count tracks
-draw count nearly 1:1.
+* **Draws are the largest total** (3.34 of 7.30 ms) purely by count. At 2.13 µs
+  each and roughly two Metal calls' worth of work with dedup on, the cost is the
+  per-call submission itself, not CPU-side bookkeeping — the `state` bucket proves
+  bookkeeping is ~37 ns (`16401` calls in 0.60 ms), so a draw is ~57× a state set.
+* **Barriers are the most expensive per call** (4.87 µs, and `list end` 8.16 µs,
+  `dispatch` 7.28 µs). In `fence-chain=6`, which is what this run used
+  (`ml1110 fence-chain = 6`), a barrier either ends an open compute/blit encoder or
+  closes an unsynced render pass, and every encoder it ends joins the fence set.
+  Those three items sum to 5.4 ms/frame for 417 calls — i.e. **encoder turnover,
+  not draws, is where the per-call cost lives.**
 
-**`ml1436` reports the spread, because the means above can be a lie.** A mean of
-2.13 µs per draw is either every draw paying it (architectural: fewer draws or
-fewer encoder boundaries) or a few draws paying hundreds of µs (a pipeline realise,
-arena flush or fence — a local fix). Opposite fixes, so a second line decides it:
+`encode-batch`/`draw-dedup` are already working well, so this is not a batching
+problem that more batching fixes: `2884 chains sent in 235 calls` per frame
+(12.3 chains/call, 0 sent alone) and `18984 of 31752 state sets left out` (60 %).
+The remaining state sets that still go out are ~12768 per frame plus 11181
+offset-form binds.
+
+Autopsy counters agree on the shape: 1125 command buffers carry 15527 draws
+(13.8 draws/cb) with 16891 barriers (15.0 bar/cb) and fence waits on 0.76 of them.
+So barrier count tracks draw count nearly 1:1, which is the thing to look at.
+
+### 9.49 `ml1436`: the mean per bucket can be a lie, so the split now reports the spread (2026-11-29, built, not yet run)
+
+Every number in §9.48 is a mean, and a mean of 2.13 µs per draw is two opposite
+situations:
+
+* every one of 1567 draws pays 2.13 µs → the cost is the Metal call, and the fix
+  is architectural (fewer draws, or fewer encoder boundaries); or
+* 1560 draws pay 0.4 µs and 7 pay ~400 µs → a rare path (pipeline realise, arena
+  flush, fence) is the whole cost, and the fix is local.
+
+Committing to either without evidence would have chosen the wrong fix, so `ml1436`
+adds a second line rather than guessing:
 
 ```
+[perf] replay split per frame: draw 3.34 ms (1567) barrier 1.32 ms (271) ...
 [perf] replay spikes per frame (over 50 us): draw max 812 us 3 of 1567 (0.2%)
   barrier max 640 us 12 of 271 (4.4%) | all commands over: 20 of 20583 (0.10%)
 ```
 
-Packages: `dist/ml1436-spread-pe.wcp` + `dist/ml1436-spread-dxil-native.wcp`.
-Needs `replay-split = 1` in `madeira.cfg` — a `.wcp` environment block is inert.
+Per bucket: the slowest single command, and how many crossed 50 µs. Buckets are
+ranked by their worst command; `of which argument tables` is excluded because it
+nests inside draw/indirect/dispatch and would double-count; a bucket prints once;
+and a run with nothing over the threshold prints no spike line at all.
 
-**RETRACTED: the encoder-turnover explanation of the barrier cost.** §9.48 above
-guessed that 4.87 µs per barrier was render-pass churn. The per-frame counters
-already in the log contradict it — **1.0** overlapped render pass closed at a
-barrier per frame, and **0.0** compute encoders kept open. That cannot cost
-1.32 ms across 271 batches.
+Packages: `dist/ml1436-spread-pe.wcp` (332K) and `dist/ml1436-spread-dxil-native.wcp`
+(52K). Requires `replay-split = 1` in `madeira.cfg` (env blocks in a `.wcp` are
+inert, §9.40). Read it with `tools/local/fh6-hitch-summary.py`.
 
-The census gives the real shape: **1228 barrier entries per frame in 271 batches**,
-with 141 of 158 barrier-caused syncs waiting on *every* pending encoder. So the
-cost is the **sync**, not the pass close. Within that, `uav 384.8` entries are the
-largest class and each ORs a bit per pending encoder — the hot loop — and
-`read->read 212.5` entries can never be a sync point yet still set the sync flag,
-because `f6-rar` (which skips them) is off by default and has never been run.
+### 9.50 The barrier cost is NOT render-pass churn — the counters say 1 per frame (2026-11-29, offline)
 
-**`ml1437` measures the Reset wait instead of guessing again.** 5.5 ms median per
-frame is Madeira's own queue latency: the worker is only 27 % busy and a job is
-0.68 ms, so 1.6 ms per wait is ~2.4 jobs of queue depth. Whether the fix is
-drain-inline (game resets immediately after submitting) or more depth (worker
-behind the submit rate) depends on the **age** of the submission at the wait — a
-microsecond age means inline, a frame-sized age means depth:
+§9.48 guessed that the 4.87 µs barrier was encoder turnover: a barrier in
+`fence-chain=6` ends an open compute/blit encoder or closes an unsynced render
+pass. The per-frame counters that would have shown this were already in the log
+and contradict it:
+
+```
+[perf] ml1134 fence-chain 6 per frame: 229.3 encoders, 214.3 synced
+  (5.1 for a shared attachment), 15.1 overlapped; 0.0 compute encoders kept
+  open at a barrier; 1.0 overlapped render passes closed at a barrier; 5.0 joins
+```
+
+**One** render pass closing per frame, and **zero** compute encoders kept open,
+cannot cost 1.32 ms across 271 barrier batches. The census line gives the real
+shape:
+
+```
+[perf] ml1137 barrier census per frame: entries read->read 212.5, rt/depth->read
+  75.6, copy->read 40.4, uav 384.8, ->write/common/alias 514.4; barrier-caused
+  syncs 158.5, of which a state-aware rule needs none 0.0, a subset 17.5, all 141.1
+```
+
+So there are **1228 barrier entries per frame in 271 batches** (4.5 each), and
+141 of 158 barrier-caused syncs wait on *every* pending encoder. That is where the
+barrier time goes: the sync, not the pass close. Two consequences:
+
+* `uav 384.8` entries are the largest class by count, and `f7_need` ORs a bit into
+  the pending mask for **every** pending encoder for each of them — so this is the
+  hot loop inside the barrier handler.
+* `read->read 212.5` entries can never be a sync point in D3D12, but `f6-rar`
+  (the opt-in that skips them) is **off by default**, so they set `f6_sync_needed`
+  like any other barrier. That is the one barrier change with a spec-clean argument
+  behind it, and it is already implemented — it has simply never been run.
+
+I am retiring the §9.48 "encoder turnover" explanation. The number that decides
+between the remaining candidates is whether the sync or the census loop dominates,
+which needs the split (`draw max … barrier max …`) that `ml1436` prints.
+
+### 9.51 `ml1437`: the Reset wait is Madeira's own queue latency, and its AGE decides the fix (2026-11-29, built, not yet run)
+
+`list_Reset` blocks until the submission worker has replayed the list: 5.5 ms
+median per frame. The ml1120 line reports the wait, which proves the replay is
+late but not why, and two causes need opposite fixes:
+
+* the game resets a list microseconds after submitting it, so the worker never had
+  a chance → **drain the queue on the waiting thread**;
+* the list is a whole frame old, so the worker is behind the submit rate → **add
+  throughput or buffering depth**.
+
+The worker is only 27 % busy (10.4 ms of a 38.7 ms frame) and each job is 0.68 ms,
+so 1.6 ms per wait is about **2.4 jobs of queue depth** — consistent with the
+second cause, but that is inference, not measurement. `ml1437` stamps the list
+when the worker is handed it and reports the age at the wait:
 
 ```
 [perf] ml1437 reset latency per frame: 3.4 waits, submission age 31.20 ms
   max 88.00 ms, blocked 5.50 ms 18% of age
 ```
 
-Packages: `dist/ml1437-resetlat-pe.wcp` + `dist/ml1437-resetlat-dxil-native.wcp`
-(also carries `ml1436`'s spike line). Needs `replay-split = 1` in `madeira.cfg`.
+18 % of the age, on a frame-sized age, means the worker is behind → depth or
+throughput. A high share on a microsecond age would mean drain-inline instead. The
+measurement is gated on `replay-split`, so the default path is unchanged.
 
-Note the bug that measurement caught in itself: the first version read the blocked
-total *after* clearing it and would have printed a confident `0.00 ms` — the same
-class as the ml1430 window regression. `tests/host/check-reset-latency.py` pins the
-ordering, mutation-tested by moving the clear above the read.
+One bug worth recording: the first version read the blocked total **after** the
+line that clears it, and would have printed a confident `0.00 ms` — the same class
+of failure as the ml1430 report-window regression, and invisible in a log that
+otherwise looks correct. `tests/host/check-reset-latency.py` pins the ordering and
+is mutation-tested by moving the clear above the read.
+
+Packages: `dist/ml1437-resetlat-pe.wcp` + `dist/ml1437-resetlat-dxil-native.wcp`
+(also carries `ml1436`). Requires `replay-split = 1` in `madeira.cfg`.
 
 ### 9.52 The online claim had no evidence: sign-in is real, Horizon Life is not, and the log could not have shown either (2026-11-29)
 
@@ -4985,35 +5028,6 @@ is the measurement: `fh6-run-verdict.py` now reports the fresh-slot fraction ear
 late and says *saturating* or **NOT saturating**, so the next run confirms or refutes
 the unbounded claim in one line, and 30 checks (two more mutants die: growth disabled,
 growth sign inverted) keep that distinction from silently disappearing.
-
-**This is not the bug upstream fixed.** `fh6-wine-fex` §0005 was written against
-"a pool of about half a million small stubs ... rewritten about 2 million times a
-minute" — ~4 rewrites per stub, which is exactly the shape a slot set needs. Ours
-is 6.96M stubs at ~1.1 uses each, so the same fix is correct in principle and
-addresses a workload we do not have. The tree's own comment even sizes the arena
-budget at "~1.6M RIPs (~800 MB of slots)", which the measurement exceeds by 4.4x.
-
-**What follows from it.** The 256 MB arena budget cannot hold a 2.2 GB stub set,
-so slots spill into the 128 MB code buffers, and the code buffer is what region C
-reports at 276/278 MB with 0 free. `real_compiles = 1.35M` is then both the
-symptom and the cost that §9.53 measured as guest code.
-
-**Not yet measured, and needed before any fix is proposed:**
-
-1. whether `slot_new` keeps rising through a session or plateaus (a plateau means
-   the churn is bounded and something else holds the frame), and
-2. why the stub set is 6.96M here against ~0.5M upstream — 14x more *distinct*
-   addresses for the same game suggests our execution path materialises a
-   trampoline per thunk where theirs reuses one.
-
-Both are now first-class answers: `fh6-run-verdict.py` reports this as its own
-verdict (7 of 7), distinguishing **"the mechanism is working"** (≥20% reuse),
-**"cannot engage at this stub population"** (low reuse *and* few repeat hits — a
-workload fact), and **"the set fills and is still not reused"** (a lookup bug).
-`[pool-slot]` prints only every 65,536 hits, so a small total is reported UNKNOWN
-rather than judged. 27 checks in `tests/host/check-run-verdict.py`; five mutants
-die, including the two that survived the first attempt because those checks had
-silently failed to insert.
 
 ### 9.59 Correcting 9.57: the stub set is ~0.5–0.8M, the same as upstream's (2026-11-29, offline, 35 runs)
 
@@ -5786,6 +5800,17 @@ happened").
 `image 0x71eb670000+0xb0000 (winhttp.dll)` — the patched module loaded, at the
 right size, and never produced a line.
 
+> **CORRECTION (2026-11-29, §23).** The size argument above does not discriminate,
+> and the conclusion it supports is wrong. The bundle's own
+> `arm64ec-windows/winhttp.dll` is *also* `0xb0000` — it is the same build — so
+> that image line is equally consistent with the uninstrumented copy having
+> loaded. The package targets `${system32}`, which does not resolve in `sysx64`,
+> where an x86-64 guest under FEX in an aarch64 session resolves imports, so the
+> instrumented module was very likely never loaded at all. Both `[http]` and
+> `[http-inet]` were silent for that reason, not because of which HTTP stack the
+> title uses. See §23.1-23.2 for the farm rule, the content-based test that
+> replaces the size test, and the repackaged `${sysarm64ec}` builds.
+
 **The module was wrong.** Wine's `wininet` is a separate HTTP implementation
 (`dlls/wininet/http.c` has its own `read_line`, status-line parse and
 chunked/gzip stream handling). It does not call into `winhttp`
@@ -5906,3 +5931,2084 @@ the two runs are not yet a controlled comparison (different content path, and
 this one spent time being driven through menus). Arm A — `FEX_POOL_RETAIN=0` on
 the same package and the same script — is the measurement that decides it, and
 the retention hypothesis stays unproven until it exists.
+
+## 10. Patch audit (2026-11-29): all five DroidDeck patches are in the tree — and what each one actually does here
+
+The question was whether the DroidDeck / fh6-wine-fex series was implemented in
+full. It is: all five are in, and 0001-0004 are doing work.
+
+**Correction (same day).** The first version of this section claimed 0001's
+trigger was "Windows-only" and therefore absent on iOS. That was wrong, and the
+error is worth recording because it is easy to repeat: `Source/Windows/` is built
+only under `if (MINGW)` (`Source/CMakeLists.txt:10`), and Madeira's FEX **is** a
+MINGW `arm64ec-w64-mingw32` build (`build/fex-arm64ec/build.sh`). The "Windows"
+frontend is the host frontend, and on iPhone it is the code that runs. Grepping
+`build/ntdll-unix/` for `InvalidateCodeBuffers*` finds nothing because the call
+comes from the dll side, not the unix half -- absence there proves nothing.
+
+| Patch | State in tree | Evidence |
+|---|---|---|
+| 0001 per-block invalidation | **in and active** | full chain: `Core.cpp:3400` → `SyscallHandler::InvalidateGuestBlock` → `Windows/ARM64EC/Module.cpp:922` → `InvalidationTracker::InvalidateGuestBlock` → `CTX.InvalidateCodeBuffersBlock`. 18,818 `[iOS-xrem]`/`[iOS-xins]` lines in the 11:26 run prove that tracker executes on device |
+| 0002 block-level SMC (`FEX_SMC_BLOCK`) | in and active | `Core.cpp:356` reads the env; `Frontend.cpp` tracks `ContainsWritableCode` |
+| 0003 L1 recommit on grow | in (ml1401) | `LookupCache.h` grow path passes `Recommit=true` and names the DroidDeck patch in its comment |
+| 0004 chained growth, live buffers, SMC batching | in and **engaged** | `[code-buffer] rollover chain=16MB +32MB / chain=48MB / chain=80MB` in one run; `LiveCodeBuffers` registry in `CPUBackend.cpp` |
+| 0005 pool stub slots | in, active, and **provably inert** | `[pool-slot] hits=720896 slot_reuse=0 slot_new=720896 rips=494692` |
+
+### 10.1 0005 cannot help this workload, whatever the rollover does
+
+`slot_reuse=0` survives the thing that was supposed to break it: with chained
+growth the code buffer now *shares* one `GuestToHostMap`
+(`LookupCache(Prev ? Prev->LookupCache : make_shared<GuestToHostMap>())`), so
+`PoolSlots` is no longer recreated per generation. Reuse is still zero.
+
+The reason is arithmetic, not a bug. A slot is only reused on an entry's
+**fourth** use (`PoolSlotsPerEntry = 3`). This run asked for 720,896 slots over
+494,692 distinct RIPs — **1.46 uses per stub**. Nothing reaches four, so nothing
+is ever reused, and the fresh-slot fraction stays 1.00 by construction. The
+retention patch (ml1441/0002) attacked the same metric from the other side and
+measured 1.7x *more* compiles, which is now unsurprising.
+
+The stub population itself (~0.5M distinct RIPs at ~241 B) is upstream's own
+number, not churn. 0005 is not the FPS lever on this content path.
+
+### 10.2 The crash is not any of the five patches
+
+Both chain-on runs die at the **same instruction**, and it is Apple's code:
+
+```
+[task-exc] BREAKPOINT #1 pc=0x1aa03646c insn=0xd4360020 imm=0xb001
+[task-exc]   TRAP-SYM pc=...libsystem_platform.dylib`<redacted>+0x34  lr=...+0x13c
+```
+
+Resolved against the device's own symbols
+(`iOS DeviceSupport/iPhone18,1 27.0.1/arm64e/Symbols/usr/lib/system/libsystem_platform.dylib`,
+slide `0x1dcb8000`):
+
+- `pc` = `__os_unfair_lock_corruption_abort + 0x34`, and `0xd4360020` is the
+  `brk #0xb001` that sits at exactly `+0x34` of that function.
+- `lr` = `__os_unfair_lock_lock_slow + 0x13c`.
+
+So a host thread called `os_unfair_lock_lock()` on a **corrupt lock word**, and
+libplatform aborted. The thread has no guest TEB (`x18=0`), the guest RIP is 0,
+and the pc is not in either JIT pool, so this is *host* state — no translation,
+no guest instruction, and no DroidDeck patch is involved. Our handler correctly
+declines to adopt a TEB-less fault; SIG_DFL then kills the process.
+
+`__os_unfair_lock_lock_slow` is only reached from `os_unfair_lock_lock`, and
+this tree never calls it directly, so the lock belongs to libc: malloc, dyld,
+libdispatch or libobjc. Nothing in the log forks (`fork`/`posix_spawn` count: 0),
+so the classic "child inherits a held libc lock" story is out.
+
+**Decoded, 2026-11-29.** The reason code reaches `__crash_info` as `w0`, and the
+function stores a message pointer for it. Reading that pointer out of the device
+symbol file gives Apple's own words:
+
+```
+BUG IN CLIENT OF LIBPLATFORM: os_unfair_lock is corrupt, or owner thread exited without unlocking
+```
+
+The observed code is `w0=0x1e2f2`, which selects that branch (the other string,
+for codes above `0x40000`, is the shorter "is corrupt"). So this is **a thread
+that went away while holding an `os_unfair_lock`**, and the next thread to take
+that lock aborts. `[thread-stacks]` in the same run lists two ports with
+`pc=0x0 sp=0x0` — ports whose thread has no runnable state.
+
+Why the registers were missing: the host `x0..x30` dump at `[int3-guest]` lived
+inside `if (ok)`, where `ok` requires reading *guest* state through `x28`. Every
+host abort has `x28` garbage, so the dump was skipped exactly when it mattered.
+It now prints unconditionally (`rev=ml554+ml2140`), which is how the values above
+were obtained.
+
+The class of bug is now specific: a pthread in this runtime exits while owning a
+libc lock (`malloc`, `dyld`, `libdispatch`, `libobjc`). This tree has several
+`pthread_exit` paths (`server_ios.c`, `loader_ios.c:157`, `env_ios.c:2124`), any
+of which can leave a lock owned by a dead thread. Next: interpose
+`os_unfair_lock_lock`/`_unlock` to record (lock, owner) and print the last owner
+of the lock at the abort, which names the thread and therefore the exit path.
+
+### 10.3 Also fixed today: the JIT alert tap
+
+Not a patch, but the reason launches failed by hand-vs-script. The launch path
+tapped `(605,2401)`; the button's OCR box is `603,2402 [521x57]`, so that point
+is the box's top-left corner one pixel *above* it — outside the button — and the
+loop broke immediately after tapping without checking. A miss left the alert up
+and the caller waited 45 s for a library that could not be drawn. Both scripts
+now share `tools/local/jit-alert.sh`: measured centre, verified, retried, driven
+by `iosdev ps` (0.85 s) rather than `iosdev see` (1.5 s).
+`tests/host/check-jit-alert-tap.py` runs the real loop against a fake device
+(23 checks, 4 mutants die) and caught two bugs in the helper before it shipped.
+
+## 11. The 2026-11-29 stall: a destroyed `madeira.cfg`, found by reconstructing it from the log
+
+Between 09:14 and 11:36 the game went from presenting 9,731 frames in 301 s to
+**never presenting a single frame**, dying at ~38 s. Every run in that window
+died the same way, and none of the things blamed for it were responsible.
+
+### 11.1 What was actually wrong
+
+The `madeira.cfg` in the guest container was not the working file. Every launch
+prints its *effective* settings on one line (`[madeira.cfg] k=v …`), which is
+what makes this recoverable — the working run's own log still contains the
+configuration it used. Diffing the 09:14 run's line against the 11:36 one:
+
+| key | working (09:14) | broken (11:36) |
+|---|---|---|
+| `default-buffer-swap` | `1` | `0` |
+| `swap-images` | `1` | `0` |
+| `f6-rar` | `1` | `0` |
+| `fence-chain` | `6` | `1` |
+| `barrier-render` | `0` | `1` |
+| `env.FEX_DYNAMICL1CACHE` | `1` | `0` |
+| `env.MADEIRA_SWAP_MIN_KB` | `64` | `512` |
+| `env.MADEIRA_BLOCK_RING` / `CS_X64` / `MEM_X64` / `SRW_X64` / `SYNC_LEAN` / `TLS_X64` | all `1` | **all absent** |
+| `env.FEX_CODE_BUDGET_MB` | absent | `128` |
+
+The broken file had 84 keys; the working one had 87 plus the `*_X64` fast paths.
+The restore was mechanical and evidence-based: parse the working run's
+`[madeira.cfg]` line back into `key = value` lines and push that file. No value
+was invented.
+
+### 11.2 The 2×2 that isolates it
+
+Each row is one device run, everything else identical (`ml1449` chaining FEX,
+ml1438, D3D12-v7, FH6-iOS-1.9):
+
+| config | retention | presents | session | lock aborts | wild-ptr faults |
+|---|---|---|---|---|---|
+| broken | off | **0** | 38 s (died) | 5 | 10 |
+| broken | — | 0 | 38 s (died) | 5 | 0 |
+| restored | **on** | **0** | 38 s (died) | 5 | 10 |
+| restored | off | **600** | **294 s** | **0** | **0** |
+
+Two independent ways back into the same failure: the destroyed config, and
+`FEX_POOL_RETAIN=1` on top of a good config. Both produce the identical
+signature — no presents, a wild-pointer fault storm inside libobjc, then the
+`os_unfair_lock` abort. With the restored config *and* retention off, the run
+presents at 36-40 fps (+356 to +403 per 10 s) for five minutes with none of it.
+
+### 11.3 Why retention re-broke it
+
+`fh6-run-verdict.py` refused the run on its own, before any of this was
+understood:
+
+```
+the LIVE retained arena count EXCEEDED its budget, so the bound is not being
+enforced; this is the unbounded shape that starved the image loader (9.68)
+bound: live=45 arenas(cumulative)=16 budget=16
+```
+
+So `ml1449` carries the **unbounded** retention shape. §9.68 already showed
+that shape starving the image pool; the consequence recorded here is worse than
+starvation — it also tears libobjc's data structures apart. Retention stays off.
+
+### 11.4 The crash, attributed
+
+`[host-fault]` used to print a pc and nothing else. It now prints the thread and
+an 8-frame `dladdr` fp walk (`rev=ml2141`), which required moving the host
+register dump out of the guest-state guard — it had been nested inside
+`if (ok)`, and `ok` needs guest state through `x28`, so every host abort (whose
+`x28` is garbage) printed no registers at all.
+
+That turned "a non-guest thread died" into a named subsystem:
+
+```
+[host-fault]   thread "<unnamed>" tid=128003
+[host-fault]   bt[0] libobjc.A.dylib`objc_lookUpImpOrForward+0x98
+[host-fault]   bt[1] libobjcMsgSend.dylib`<redacted>+0x44
+[host-fault]   bt[2..5] RenderBox.framework`<redacted>
+[host-fault]   bt[6..7] libdispatch.dylib`<redacted>
+```
+
+and the accompanying faults are `UNMAPPED AT ENTRY (wild pointer)` at
+`pc=0x19e0c030c`, also libobjc. So the failure is **libobjc's own data being
+corrupt in this process**, reached from SwiftUI's RenderBox on a dispatch queue.
+It is a *symptom*: with the config restored and retention off, both the faults
+and the abort vanish completely (0 and 0).
+
+### 11.5 Exonerated by A/B, with evidence
+
+- **`0004` chained growth is not the cause.** `FEX_CHAIN_GROWTH=0` on the same
+  binary, same config: still 2 lock aborts, still 0 presents.
+- **`0002` / `ml1442` (no `0004` at all) is not the cause.** 5 aborts, 0
+  presents, 0 rollovers.
+- **Memory footprint is not the cause.** The stalled run reached 4.4 GB and the
+  restored run 2.4 GB, but the same restored config with retention on failed
+  again at the same 38 s.
+- **The lock abort is not the cause of the stall.** It happens after it: the
+  `[stall] ml1304 … presented nothing for 10.0 s` line is ~1,100 lines earlier,
+  and the process then dies 11 lines after the last abort.
+
+### 11.6 What is left
+
+The working baseline still hitches hard: worst frames in the 294 s session were
+**2976.6 ms, 1376.8 ms, 926.4 ms, 763.9 ms**, and every one reports
+`gpu done this frame 1.6-5.4 ms, cpu-wait 0.0-0.1 ms`. The GPU finishes in single
+digits; the time is spent before submission. That is the §9.70 conclusion again
+(guest CPU, dominated by translation), and it is where the FPS work continues.
+
+## 12. Where the frame time actually goes (2026-11-29, working baseline)
+
+Measured on the §11 baseline: 294 s, 11,566 presents at 240 s (the `+600` in the
+`[promote]` lines is a *per-10 s window* delta = 60 fps, not a session total),
+median window 56.8 fps, worst frame 2976.6 ms.
+
+### 12.1 Not the D3D12 layer, and not compile volume
+
+`fh6-hitch-summary.py` on the working log: the D3D12 layer costs **2.3 ms/frame**
+(median of 49 windows), the GPU is busy **14% of wall**, and named CPU sites
+(pso+tex+heap+ecl) account for **10.6 ms of 10744 ms** across the twelve worst
+hitches — 0.1%. The `other` column, the game's own translated code, is the rest.
+
+Compile volume does not explain the worst frames either. Counting real compiles
+in the 3 s before each hitch:
+
+| frame | compiles/s in the prior 3 s |
+|---|---|
+| 2976.6 ms | 2,354 |
+| 1376.8 ms | 4,727 |
+| **763.9 ms** | **109** |
+| 574.4 ms | 150 |
+| 523.9 ms | 176 |
+
+The 763.9 ms frame compiled almost nothing. Across bands the medians are
+220 / 1,323 / 1,192 compiles/s for <50 / 50-200 / >=200 ms, so churn correlates
+with slow *windows* (§9.60) but is not what produces an individual multi-second
+frame.
+
+### 12.2 A chronic 97k-request/second wineserver storm
+
+`[srv-req] ml1055` reports a rolling 200,000 requests:
+
+```
+last 200000 requests in 1.8 s: req29=91739(tid 015c ~46328)
+                                req41=89716(tid 015c ~46127)
+                                req31=15909(tid 015c ~15202)
+```
+
+`req29 = select`, `req41 = release_semaphore`. Since each slot keeps only the
+top four threads, that one thread does at least **46,000 waits and 46,000
+releases in 1.8 s**, and `[xp-t]` bills it **100.5 s of CPU** across a 294 s
+session — 34% of a core, permanently.
+
+The shape histogram says it is mostly `WaitForMultipleObjects` with
+`bWaitAll=TRUE` (`all of many ~40,000` per window) against a semaphore+event
+pair, i.e. a producer/consumer handoff, not a spin.
+
+This is **chronic and pre-existing**: 97k req/s in this run, 99k in the
+9,731-present `v7-online` run, 98k in `control-retain0-nocopy1`. Never
+addressed, and worth fixing, but it is **not** the hitch mechanism: hitches
+cluster in the *slow* request windows (11 of 26 hitches >=200 ms near a <=25k
+req/s window, 2 near a >=125k one). When the game hitches, its threads stop
+issuing requests, so the rate falls. Do not read the storm as the cause.
+
+### 12.3 Footprint growth triples the hitch rate
+
+`[xp]` carries `fpMB` (phys_footprint) and `rdKB`. The session sits at
+**~1,300 MB** for 241 s, then steps to **~2,450 MB** and stays there.
+
+| phase | length | hitch frames | hitches per 10 s | worst frame |
+|---|---|---|---|---|
+| ~1,300 MB | 241 s | 49 | **2.04** | 1377 ms |
+| ~2,450 MB | 53 s | 40 | **7.48** | 2977 ms |
+
+3.7x more hitch frames in the high-footprint phase. The state is
+memory-pressure: the worst frame shows `rdKB` at **264 MB/s** with `fpMB`
+falling 2361 -> 2211 inside one frame, and page-ins peaking at **11,312/s**.
+
+### 12.4 `default-buffer-swap-wire=1` makes it worse - do not use it
+
+`default-buffer-swap=1` was already moving **607 MB** of DEFAULT buffers to
+file-backed storage, but left them pageable. The source warns about exactly that
+(8,081 page-ins/s on Horizon Forbidden West, GPU time 16.5 -> 48-57 ms), so
+`default-buffer-swap-wire=1` looked like the obvious fix. Wiring succeeds
+("3 of them wired, 607 MB; 0 refused by VirtualLock") and it is a clear
+regression:
+
+| | without wire | with wire |
+|---|---|---|
+| session | 294 s | 482 s |
+| median window fps | **56.8** | **31.7** |
+| p50 of p50 frame | **16.7 ms** | **26.0 ms** |
+| D3D12 layer CPU/frame | **2.3 ms** | **7.2 ms** |
+| GPU busy (max) | 51% | 95% |
+| hitch frames / 10 s | 3.0 | 12.7 |
+
+Matched on the opening sequences (first 20/40/60 hitch frames) it is worse at
+every checkpoint: median 138.9/133.6/122.6 ms against 84.2/116.8/116.8 ms. It
+was reverted and is absent from `configs/madeira.fh6-verified.cfg`.
+
+The likely reason follows from §12.3: mlock pins those 607 MB so they cannot be
+reclaimed, which squeezes everything *else* in a process already under pressure,
+and the pages it saves were not the ones being evicted. The footprint line holds
+what the private buffers held before.
+
+### 12.5 The footprint step is 11 failed steer allocations (632 MB)
+
+The +634 MB step in §12.3 is not the game loading content. It is eleven buffers
+that the address-space steering valve could not place, each falling back to
+anonymous memory inside the guest band:
+
+```
+[steer] #1 size=0x4af0000 reserved_total=0MB   armed=va-pressure -> FAILED, falling back 0x0
+[steer] #5 size=0x2550000 reserved_total=512MB armed=va-pressure -> FAILED, falling back 0x0
+```
+
+All 11 attempts in the run fail, and the sizes sum to **632.4 MB** against a
+measured footprint step of **634 MB**. Zero succeed ("above ceiling" never
+prints). So the step, and therefore the 3.7x hitch-rate increase in §12.3, is
+produced by a code path that has never placed a single allocation in this run.
+
+**Why it has nowhere to go.** `virtual_ios.c` gives the valve two places:
+
+| band | owner | state in this run |
+|---|---|---|
+| `[0x7C00000000, 0x8000000000)` (steer slot, ml170) | shared with the FEX arena | **fully wired by FEX**: `[fex-arena] ml797 ec-child channel WIRED base=0x7c00000000 end=0x8000000000` |
+| `[0x7400000000, 0x7800000000)` (spill, ml135) | "the third-pool slot" | **inside a 30 GB pool reservation** |
+
+That second row is the bug. The log shows the pool taking
+`[bigres-use] POOL 0x73ffff0000 +30720MB`, i.e. `[0x73ffff0000, 0x7b7fff0000)`,
+which swallows the whole spill band:
+
+```
+pool  [0x73ffff0000, 0x7b7fff0000)
+spill  0x7400000000   -> inside pool: True
+```
+
+ml135 capped the spill at `0x7800000000` on the reasoning that
+`[0x7400000000, 0x7800000000)` is "the third-pool slot, which is what we are
+speculating with", so overflow could only cost the speculative pool. What this
+run shows is the reverse case: the *pool* took that slot for 30 GB, so the
+overflow band is not free either. ml171's fallback slot `0x7400000000` inherits
+the same collision.
+
+The only free space left between the pool's end and the steer slot is
+`[0x7b7fff0000, 0x7c00000000)` = **2048 MB** — enough for the 632 MB that fails
+here, but it is not a fixed band, and the pool's height is not a constant of the
+build.
+
+Not patched in this pass: the address map here is the most heavily tuned code in
+the runtime (ml132, ml135, ml170, ml171, ml173, ml210, ml462, ml462, ml797), and
+an untested address change is how a booting run becomes a non-booting one. The
+evidence above is what a targeted experiment needs: log pool placement, then
+place the overflow band relative to the pool's actual end rather than at a fixed
+address.
+
+## 13. Settings entry: the crash is `COMCTL32.345`, and it is a packaging gap (2026-11-29)
+
+The operator reported "settings entry causes a stall until it eventually crashes."
+It was logged, in the run that the `default-buffer-swap-wire=1` experiment had
+left running (`/tmp/fh6-now.txt`, 12,592,306 bytes, 12:27:06 → 12:39:31). The
+session was healthy — **19,073 presents, 56-60 fps** — right up to the settings
+screen, and then it was not.
+
+### 13.1 The actual chain, in order
+
+```
+12:38:01.7  [sock-tl] ... total=4397.2ms ... fate=upgrade-sent      <- 4.4 s socket stall
+12:38:02.0  [fault_rip] rip=0x143600130 addr=0x10 kr=INVALID_ADDRESS  <- first fault
+            [mach_exc] UNHANDLED #1 pc=0x130b81878 addr=0x10 x18=0x0
+            [guest-regs] rax=0x2 rcx=0x766684b8d0 rdx=0x708e4be900
+            [guest-obj] rcx vt=0x1466b6768  (fh6.exe RVA 0x66b6768)
+            [guest-mem] [rcx+0] = 466b6768 00000001 65d5c160 00000076 ...
+12:38:08.2  [fault_rip] cnt=3 rip=0x160e1b9dc addr=0x708dcc3f20 kr=PROTECTION_FAILURE
+12:38:08.2  [stack-ovf] StackBase=0x708e4c0000 StackLimit=0x708dcc4000
+            [fault_rip] guest-obj rdx=0xc00000fd   <- STATUS_STACK_OVERFLOW
+            [rip-leak] guest RIP 0x160e1b9dc IS POOL addr          <- x86 decoder on ARM64
+12:39:31    [waiters] parked=12 over60s=8 (age 87-115 s), then dead
+```
+
+The stall is **not** a hang we caused and then failed to break: between 12:38:02
+and 12:38:08 the game is executing its own exception path, and the 87-115 s of
+parked waiters afterwards is that path flailing on a stack it has already
+overflowed. `[rip-leak]` is the end state, not the beginning: the guest RIP has
+become a FEX pool address, so the "x86" bytes in `[guest-x86-post32]`
+(`e0 03 08 aa fd 7b 42 a9 ...`) are in fact ARM64 — the crash dump is decoding
+host code as x86, and every register printed after that point is meaningless.
+
+### 13.2 `COMCTL32.dll.345`, 1,042 times
+
+Three lines above the overflow, and then again through the run:
+
+```
+wine: Call from 0000000160DD6724 to unimplemented function COMCTL32.dll.345, aborting
+```
+
+`grep -c` on the log: **1,042**. Ordinal 345 is `TaskDialogIndirect`; ordinal 344
+is `TaskDialog`. FH6 calls it on this path, Wine cannot resolve it, and the
+unimplemented-stub path aborts the calling thread. §9.42 already identified this
+same abort at boot; what is new here is that it is *also* what settings entry
+does, and that it repeats a thousand times instead of once, which is what turns
+it from "process exits" into "stall, then stack overflow, then exit."
+
+### 13.3 Why it cannot resolve, and this is the real defect
+
+FH6's own embedded manifest asks for it explicitly:
+
+```xml
+<dependency><dependentAssembly>
+  <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls"
+    version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df"/>
+</dependentAssembly></dependency>
+```
+
+Activation-context resolution is implemented here (`wine/dlls/ntdll/actctx.c`)
+and it is the standard Wine mechanism: `lookup_winsxs()` scans
+`C:\windows\winsxs\manifests` for a name matching
+`<arch>_<name>_<token>_<major>.<minor>.*.*_<lang>_*.manifest`, then
+`get_manifest_in_manifest_file()` maps the assembly's `<file name="comctl32.dll">`
+to a real module. That means the assembly has to exist twice on disk: a manifest
+in `winsxs\manifests`, and the DLL beside it.
+
+Neither half is shipped:
+
+| module | built? | RT manifest | `TaskDialogIndirect` |
+| --- | --- | --- | --- |
+| bundle `arm64ec-windows/comctl32.dll` | yes (1,966,080 B) | probe only | **absent** |
+| `dlls/comctl32_v6` → `comctl32_v6.dll` | **no — never built** | v6 assembly + `<file name="comctl32.dll">` | **ordinal 345** |
+
+`wine/loader/wine.inf.in` lists `11,,comctl32_v6.dll,-` in two places, so the
+tree has always *intended* to install it; `tools/build/build-wine.sh` only builds
+headers out of `build-arm64ec`, and `find wine/build-* -name 'comctl32_v6.dll'`
+was empty in all three trees. So the app requests v6, there is no assembly with
+that identity to satisfy it, and the loader quietly falls back to the plain
+`comctl32.dll` — the trimmed 71-export build that has no ordinal 345.
+
+**So this is a packaging gap, not a guest bug and not a translation bug.** The
+guest is entitled to that export.
+
+### 13.4 The fix, built and verified offline
+
+`make -C wine/build-arm64ec dlls/comctl32_v6/all` builds cleanly (5,242,880 B,
+420 exports, 126 named, RT manifest present, `OrdinalBase=2`):
+
+```
+ordinal 344 <- TaskDialog
+ordinal 345 <- TaskDialogIndirect
+```
+
+That is exactly the pair FH6 asks for. Note `OrdinalBase=2`: the export-table
+index for `TaskDialogIndirect` reads 343, and `2 + 343 = 345` — read the base, or
+the ordinal check will look off by two.
+
+### 13.5 The install attempt that did not boot — and what it does and does not prove
+
+Packaged with `tools/wcp/make-builtin-wcp.sh` (1.2 MB) and installed with
+`tools/local/wcp-install-offline.py --enable`, the next launch failed:
+
+```
+[jit-pool] EXHAUSTED (image 0x71d5290000+0x950000): want=0x954000
+           bump=0x2feec000/0x30000000 ... FAILING the load
+[jit-pool] shell32.dll / dinput8.dll / advpack.dll: no JIT-pool copy ...
+[Wine ntdll/server] process_exit_wrapper(-1073741515)   <- 0xC0000135
+[exit-report] status=0xc0000135
+```
+
+with ~60 repeated `[file-fail] ... NtCreateFile ... comctl32.dll` probes before
+it. The pool was at 767 MB of 768 MB, which is §9.42's documented boot failure
+arriving on its own schedule, so **this run does not by itself convict the new
+DLL** — the honest statement is that it is unattributed, not that it is proven
+harmless or proven guilty. Two things are worth noting for the next attempt:
+
+1. The failure mode is `STATUS_DLL_NOT_FOUND` via pool exhaustion, and the v6
+   module is **+3.3 MB** larger than the base it replaces, loaded several times
+   per session (`[jit-pool] image ... (comctl32.dll)` appears four times in one
+   healthy run). On a 768 MB pool that already touches 767 MB, size is not free.
+2. The override never appears to have been *found* — every probe is
+   `C:\windows\system32\comctl32.dll` and friends returning
+   `0xc0000034`. A component on `WINEDLLPATH` that the loader probes but never
+   opens is a packaging-layout problem in its own right, independent of the DLL.
+
+The component was disabled immediately and the baseline re-verified rather than
+left in an unknown state: **7,218 presents and climbing at 180 s**, base
+`comctl32.dll` loading normally from the bundle.
+
+### 13.6 What this means for the next attempt
+
+The ordinal is the requirement; how it is delivered is an implementation choice
+with very different risk:
+
+- **Replace the base DLL** (what was tried). Correct by construction — the module
+  the game already loads gains the export, no actctx dependency. But it grows the
+  module 2.7x and depends on a component layout the loader did not resolve here.
+- **Ship the v6 assembly properly** — `winsxs\manifests\<id>.manifest` plus the
+  DLL under `winsxs\<id>\comctl32.dll`. This is the mechanism the manifest asks
+  for and adds nothing to any module the game already loads. It is more files.
+- **Add 344/345 to the trimmed base.** Smallest delta and no new assembly. Needs
+  `taskdialog.c` plus the `SysLink` class in the base build, which is exactly the
+  source set `dlls/comctl32_v6` already carries.
+
+Whichever is chosen, the check is the same and it is cheap: a settings entry that
+produces `0` matches for `COMCTL32.dll.345` in the log, and a session that does
+not end in `STATUS_STACK_OVERFLOW` / `[rip-leak]`.
+
+### 13.7 The non-booting attempt: attributed, and it was the override after all
+
+§13.5 called the failure unattributed and §13.7's first draft guessed it was
+independent of the DLL. **Both were wrong, and the second draft was written on
+weaker evidence.** The comparison that settles it is copy counts per module:
+
+| | healthy run | failed run |
+| --- | --- | --- |
+| distinct maxima | 6 (`ws2_32`, `wintrust`, `winmm`, `wininet`, `windowscodecs`) | **62 `comdlg32`, 44 `shell32`, 40 `winmm`, 40 `shlwapi`, 39 `dinput8`** |
+| total image copies | 388 | 354 (in a run that died early) |
+| `comctl32.dll` pool copies | **6** | **0** |
+| `comctl32.dll` ever an image | yes, 6× | **never** |
+| unloads / unmaps | — | **0** |
+
+Three candidate causes, all eliminated from the log first:
+
+| candidate | present? | evidence |
+| --- | --- | --- |
+| `FEX_POOL_RETAIN` unbounded retention | **no** | 0 occurrences of `pool-retain` |
+| pool-clone arena residency (256 MB of 768) | **no** | no `[pool-slot]` line was ever printed; FH6 died during startup |
+| `MADEIRA_X64_IMAGE_NOCOPY=1` missing | **no** | present in the `[madeira.cfg]` echo and it still exhausted |
+
+**The mechanism.** The replacement `comctl32.dll` was packed at
+`files/lib/wine/arm64ec-windows/comctl32.dll`, but the builtin component layout the
+app resolves is `Components/<id>/pe/arm64ec-windows/` — that path is stated in
+`tools/wcp/make-builtin-wcp.sh`'s own header and the package violates it. So the
+override was never found: **zero** pool copies, and 56 failed `NtCreateFile`
+probes for `comctl32.dll` on every Windows search path.
+
+A module that every one of shell32 / comdlg32 / shlwapi / shdocvw / cryptui /
+mlang imports then could not load, and each consumer load was **retried from
+scratch**: a fresh image window, a fresh pool copy, and no unload anywhere in the
+run. `shell32` alone was mapped 44 times at successively lower bases —
+
+```
+image 0x71fe560000+0x950000 (shell32.dll) → used=0x197c000   (25 MB)
+image 0x71fa0f0000+0x950000 (shell32.dll) → used=0x5f1c000   (95 MB)
+image 0x71f94e0000+0x950000 (shell32.dll) → used=0x6b3c000  (107 MB)
+image 0x71f8800000+0x950000 (shell32.dll) → used=0x7830000  (120 MB)
+```
+
+— always from the identical loader stack (`0x108a80000+0x1eeb4c …`). That is the
+410 MB `[pool-img-top]` attributed to shell32, and 44 copies × 7.3 MB accounts for
+it without needing any other explanation.
+
+**So: not the DLL's size, and not a pre-existing pool bug.** The retry loop is a
+*consequence* of the unresolvable override, and the pool exhaustion is a
+consequence of the retry loop. Two lessons worth keeping:
+
+1. **The counter is cumulative.** `ios_pool_img_top[].bytes` is incremented with
+   `+=` and `ios_pool_img_dump()` labels it "cumulative pool bytes copied"
+   (`virtual_ios.c:3807-3850`). It measures how many times an image was copied,
+   not how much is resident. Read it that way or the numbers make no sense
+   (410 MB for a 7 MB DLL).
+2. **A module that fails to resolve is far more dangerous than one that is merely
+   large**, because the cost is paid per consumer retry, not once. Any component
+   override should be validated by `grep -c '(name.dll) → pool'` being non-zero —
+   zero copies for a module the title needs is the failure signature to look for
+   first, and it is checkable in 10 seconds.
+
+## 14. Why the comctl32 override crashed at boot, and what actually fixed it
+
+Section 13 built the fix and section 13.7 got the component to load. It then crashed
+the guest **at boot, before a single present**, in two consecutive runs. The cause was
+not the TaskDialog code and not the override mechanism. It was the **debug sections the
+build tree emits**.
+
+### 14.1 The A/B that isolated it
+
+`thermal=serious` was present in both the healthy run and the failures, so heat was
+eliminated as the variable. The only difference left was whether the override was
+enabled:
+
+| run | override | presents @150s | `fault_rip` | `process_exit_wrapper` |
+|---|---|---|---|---|
+| control | **off** | 6,600 | **0** | 0 |
+| 1.16 (with fix) | on | 0 | 19 | 2 |
+| retry (with fix) | on | 0 | 17 | 2 |
+| 1.17 (rebuild, **no** fix) | on | 0 | 17 | 2 |
+| 1.18 (with fix, **stripped**) | on | 6,669 | **0** | 0 |
+
+The third row is the important one. `1.17` contains no TaskDialog code at all, and its
+`.text` is **byte-identical to the shipped DLL** (both 589,824 B), yet it crashed with
+the same 17 faults. That exonerates the patch and points at the only thing all three
+failing packages shared: the file itself.
+
+### 14.2 What differed
+
+The build tree emits **14 sections**; the shipped DLL has **8**. The extra six are
+`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`, `.debug_aranges` and
+`.debug_ranges`, which take the file from 1,966,080 B to 4,325,376 B. The crash
+signature is a use-after-free (`process_exit_wrapper(-1073741819)` then
+`brk #0xb001` with `guest_rip=0x0`), not a missing export — the module's own code never
+ran far enough to matter.
+
+Note the earlier suspicion in section 13 that this might be the `0001` import-thunk
+prologue problem was **wrong**: `pe-thunks.py` reports `hotpatch=0 bare-ff25=0` for both
+DLLs, identical shape. Only `kernel32` is affected by that warning.
+
+### 14.3 The fix
+
+Strip at package time. `tools/wcp/make-builtin-wcp.sh` now runs `llvm-strip
+--strip-debug` on every DLL it packages, which reproduces the shipped section table
+exactly:
+
+| build | file | `.text` | sections |
+|---|---|---|---|
+| shipped | 1,966,080 | 589,824 | 8 |
+| rebuild, unstripped | 4,325,376 | 589,824 | 14 |
+| rebuild **with fix**, unstripped | 4,587,520 | 655,360 | 14 |
+| rebuild **with fix**, stripped | 2,031,616 | 655,360 | **8** |
+
+The stripped artifact is `shipped + exactly .text growth`, with the same eight sections
+in the same order. It boots with 6,669 presents and 0 faults.
+
+**Rule:** a `Wine-Builtin` override is only a minimal delta when its section table
+matches the shipped image. Strip it, and gate on the table matching —
+`tests/host/check-comctl32-taskdialog.py` now fails any DLL whose section set differs
+from the shipped one (mutation-tested against both the unstripped fix and the no-fix
+control). Two entire launches were burned on a 2.4 MB pile of debug info.
+
+## 15. The steer valve cannot help FH6, and the reason is by design
+
+Section 12 recorded the footprint stepping 1.3 -> 2.45 GB and the hitch rate tripling
+(2.04 -> 7.48 per 10 s), and attributed the step to **11 failed steer allocations**. That
+attribution was right about the count and wrong about the cause, in a way worth writing
+down because the first reading of the evidence pointed at a plausible-looking bug.
+
+### 15.1 What the log first looked like
+
+Every attempt fails, and 0 bytes are ever steered:
+
+```
+[steer] #1..11 size=0x4af0000.. reserved_total=0MB armed=va-pressure -> FAILED, falling back 0x0
+[va-scan] FAILED window=0x7400000000..0x7800000001 ... tries=0 skips=0
+          | seen=0x7400000000..0x73ffff0000 ... stop=window<size@entry(bottom-up)
+[va-scan] ml749 INVERTED WINDOW base=0x7400000000 >= end=0x73ffff0000
+```
+
+`tries=0 skips=0` plus an inverted window reads as "the window is misconfigured" — the
+steer fallback base `0x7400000000` sits 64 KB above `ios_furniture_ceiling`
+(`0x73ffff0000`), and if `limit_high` is dropped the clip to the ceiling collapses the
+range. That was the working hypothesis, and it is **wrong**.
+
+### 15.2 Why that reading is unsound
+
+`ios_scan_base`, `ios_scan_end` and `ios_scan_stop` are **process globals**, not
+per-call state. A concurrent FEX-arena scan legitimately has the window
+`0x705325c000..0x73ffff0000`, and it overwrites those globals between the steer thread
+setting them and the FAILED line printing them. The giveaway is the mixed line above:
+base `0x7400000000` belongs to the steer request, end `0x73ffff0000` belongs to the arena
+request. The printed window (`0x7400000000..0x7800000001`) is in fact a perfectly valid
+16 GB range, and `tries=0` came from the other thread.
+
+**Do not read `seen=`/`stop=` from a `[va-scan]` line on a multi-threaded title.** Use
+`[slot#N]`, which is a direct `mach_vm_region` walk and cannot race.
+
+### 15.3 What the authoritative probe shows
+
+```
+[slot#1] 0x7400000000+16GB CLEAR                    (periodic, at boot)
+[slot#1] 0x7400000000+16GB DIRTY regions=5 occupied=16384 MB
+         first=0x73ffff0000+0x2aaa40000             (jumbo reserve failed)
+[slot#2] 0x7800000000+16GB DIRTY regions=1 occupied=19797 MB
+[slot#3] 0x7c00000000+16GB DIRTY regions=2321 occupied=16384 MB   (FEX arena)
+```
+
+Slot#1 is **100 % occupied** — 16,384 MB of 16 GB — and its first occupant starts at
+`0x73ffff0000`, 64 KB *below* the slot, which is the ml106 guard-style packing signature
+(a 10.9 GB reserve overhanging its slot by 64 KB). So the steer valve's second range is
+not truncated by a bad bound; every byte of it is already taken by CEF's
+PartitionAlloc pools.
+
+That is **working as designed**, and the source says so: the ml106 comment reserves
+`[0x73ffff0000, 0x78)` for the guard-style pool and `[0x78,0x7C)` plus `[0x7C,0x80)` for
+the off=0 pools, "all three pools fit". The steering valve's own comment already warned
+that "PartitionAlloc owns those slots and could commit into one later". In a CEF title it
+does, immediately, every run.
+
+### 15.4 Conclusion
+
+The steer valve's fallback range is **structurally unavailable in FH6**. It is not a bug
+to fix and there is no spare VA to point it at: usable VA is one ~63 GB window
+(`0x7038000000..0x7fffffffff`), of which the FEX arena takes 16 GB, the CEF pools take
+32 GB, and furniture needs the rest. Retire this lead — the footprint step needs a
+different explanation, and a "fix the steer collision" change would only relocate the
+fallback, not create room.
+
+Instrumentation added meanwhile: `[poolwin]` (`MADEIRA_POOLWIN=1`, off by default) prints
+the pool-band request at each stage. It is only useful together with the caveat above,
+which is why the gate defaults to off.
+
+## 16. The settings fix was packaged for the wrong architecture
+
+Section 13 built TaskDialog into the **arm64ec** comctl32 and section 14 got that
+override loading. Settings still stalled: 1,001 more `COMCTL32.dll.345 ... aborting`
+and 19 stack overflows. The patch was correct and the package was well-formed. It was
+simply never the image the guest runs.
+
+### 16.1 How the arch was identified
+
+The size of the mapped image is the discriminator, and it needs no guesswork. Every
+comctl32 copy in the bundle has a distinct `SizeOfImage`:
+
+| bundle copy | `SizeOfImage` | file |
+|---|---|---|
+| `aarch64-windows/comctl32.dll` | **0x160000** | 1,835,008 |
+| `arm64ec-windows/comctl32.dll` | 0x180000 | 1,966,080 |
+| `i386-windows/comctl32.dll` | 0xfb000 | 1,388,544 |
+
+The log's pool-copy line names both the size and the module:
+
+```
+[jit-pool] image 0x71fee20000+0x160000 (comctl32.dll) → pool ...
+```
+
+`0x160000` is the **aarch64** build. So the guest maps
+`aarch64-windows/comctl32.dll`, and an override staged only under
+`pe/arm64ec-windows/` can never be reached — `[builtin-any]` probes stayed at 0 and
+`[builtin-override] using …` named only `ntdll.dll`.
+
+Note the related false trail: `[va-scan]`-style reasoning about which file loaded is
+unreliable, but `[file-fail]` lines naming
+`Components/<id>/pe/aarch64-windows/…` are direct proof that `WINEDLLPATH` *is*
+searched for the aarch64 face — the package just had nothing there.
+
+### 16.2 The export stub, and what a real fix looks like
+
+The bundled aarch64 comctl32 exports **114** names, none of them TaskDialog. Its export
+table still reserves ordinals up to 421 (`Base=2`, 420 functions), so ordinal 345
+resolves to a Wine stub — which is exactly what prints
+`unimplemented function COMCTL32.dll.345` and aborts the thread.
+
+A correct build adds the two names without disturbing the rest:
+
+```
+bundle aa64    named=114  TaskDialog=[]
+patched aa64   named=116  TaskDialog=['TaskDialog', 'TaskDialogIndirect']
+               .text vsz 0x809bc -> 0x88914 (+32.6 KB)
+```
+
+`wine/build-macos` is the tree that emits `aarch64-windows` (`build-arm64ec` emits
+arm64ec, `build-i386` i386). `tools/wcp/make-builtin-wcp.sh` had `arm64ec-windows`
+hardcoded in three places, so it *could not* package the arch that matters; it now
+derives the arch folder from the built DLL's own path and refuses to guess.
+
+### 16.3 STATUS: the aarch64 package is built but NOT shippable yet
+
+Enabling the patched aarch64 comctl32 crashed the guest: 16 `fault_rip` /
+`0xC0000005` with the same `UNMAPPED AT ENTRY` + `[rip-leak] … IS POOL addr`
+signature as the debug-section crash of section 14. The control run with the
+same packages but that one disabled is healthy:
+
+| run | aarch64 patched | faults @150s | presents |
+|---|---|---|---|
+| probe (1.18 only) | no | 0 | 4 logs, healthy |
+| `WINEDLLOVERRIDES=comctl32=b` | no | 18 | 1 |
+| 1.19 aarch64 enabled | **yes** | 16 | 0 |
+| control (1.19 disabled) | no | **0** | **3,207** |
+
+So the aarch64 build is the current blocker, and it is **not** the debug-section
+problem again — the artifact is stripped, 6 sections, `SizeOfImage` identical to the
+bundle. The likely cause is drift: `dlls/comctl32` was touched by `201f3eff` (2026-11-26)
+after the shipped bundle was built, so a rebuild is not a minimal delta any more. The
+next step is to build the aarch64 DLL from the bundle's own source state plus only the
+TaskDialog change, and re-A/B before anything is shipped.
+
+Until that is resolved the settings menu still aborts on `.345`. Do not describe the
+settings bug as fixed: a booting game with a working TaskDialog export table is not the
+same thing as a settings menu that opens.
+
+### 16.4 Import-table parity was not the cause either
+
+The one real source difference between the shipped aarch64 comctl32 and a rebuild is
+`201f3eff` (2026-11-26), which moved `oleacc winmm` from `DELAYIMPORTS` to `IMPORTS`.
+A rebuild with the bundle's `DELAYIMPORTS` form does put the import table back in line —
+
+```
+bundle aa64  : user32 gdi32 advapi32 kernelbase winmm ucrtbase kernel32 ntdll
+1.19 build   : user32 gdi32 advapi32 kernelbase oleaut32 oleacc winmm ucrtbase kernel32 ntdll
+1.20 build   : user32 gdi32 advapi32 kernelbase oleaut32 ucrtbase kernel32 ntdll
+               (oleacc/winmm via -delayload; oleaut32 remains, it is in IMPORTS upstream)
+```
+
+— and `oleaut32.dll` and `oleacc.dll` both exist in `aarch64-windows/`, so nothing is
+missing at load time. It still crashed: 15 `fault_rip`, `presents=0`, exits 2, in the
+same `UNMAPPED AT ENTRY` shape. Import parity is therefore not the trigger, and neither
+is the debug-section rule of section 14 (these artifacts are stripped, 6 sections,
+`SizeOfImage` equal to the bundle's).
+
+So a comctl32 rebuilt for aarch64 from this tree is **not** interchangeable with the
+shipped one for reasons not yet isolated. Two candidate explanations remain, and both
+should be tested before writing any more code:
+
+1. The shipped aarch64 comctl32 was built from a *newer or different* source state than
+   `wine/build-macos` currently compiles (the bundle was built 2026-11-14; `build-macos`
+   object files are from the same period but not necessarily the same inputs).
+2. The aarch64 face is not the image the failing call uses at all, and the pool address
+   `0x160DD6724` in the abort belongs to a different module; `[pool-caller]` names
+   comctl32 at `0x108e80000`, which is not that address.
+
+Either way the honest state is: **the settings menu still aborts on `COMCTL32.dll.345`
+and nothing shipped changes that.** The arm64ec package (section 13/14) is real work with
+a real TaskDialog export table, and it boots and plays cleanly, but for this title it is
+inert. Do not report the settings bug as fixed.
+
+Decision taken: 1.19 and 1.20 are left **disabled** on the device; 1.18 stays enabled.
+The verified baseline (section 9's cfg, 85 keys) is unchanged, and the `env.WINEDLLOVERRIDES
+= comctl32=b` experiment used to probe the builtin path was reverted.
+
+### 16.5 The aarch64 override cannot be delivered by this mechanism at all
+
+The decisive experiment was to package the **shipped DLL's own bytes** — no rebuild, no
+patch, byte-for-byte the file that already works — as an aarch64 builtin override:
+
+```
+staged == shipped bytes: True      (FH6-iOS-1.22-aa64-shippedbytes)
+→ presents 0, faults 16, exits 2
+```
+
+The guest then dies at boot with a wild stack pointer, which no DLL content can explain:
+
+```
+[fault_rip] rip=0x164cbc69c ... <== UNMAPPED AT ENTRY (wild pointer)
+[rip-leak] guest RIP 0x164cbc69c IS POOL addr
+[rip-leak] guest RSP=0x1aa3c stack: 0 0 0 0 0 0 0 0
+```
+
+So the trigger is **where the file comes from**, not what is in it. Whatever maps
+`aarch64-windows/comctl32.dll` for this title does not tolerate the image being served
+from `Documents/Components/<id>/pe/aarch64-windows/`, even though the identical bytes
+served from the app bundle are fine. Section 13's TaskDialog export table is therefore
+correct and undeliverable: the settings menu keeps aborting on `COMCTL32.dll.345`.
+
+**Measurement hygiene, learned the hard way.** Four consecutive launches all crashed
+(16 faults) even with progressively simpler configs, including one with no override
+enabled; after a 90 s cooldown the same config presented 5,087 frames with zero faults.
+Back-to-back launches on this device produce boot crashes that look exactly like a
+regression. Every A/B below was re-taken with >=120 s of cooling, and each pair holds:
+
+| config | presents @120 s | faults |
+|---|---|---|
+| 1.18 arm64ec only (control) | 3,207 / 4,995 / 5,087 / 4,910 | 0 |
+| 1.19 / 1.20 / 1.21 / 1.22 aarch64 | 0 | 15-16 |
+
+Any conclusion drawn from runs launched minutes apart from a previous session is void.
+
+### 16.6 The Wine-kind package route does not deliver it either
+
+The builtin route fails because `find_builtin_dll()`'s override hook is unreachable for
+anything but ntdll: `[builtin-any]` probes stay at 0 while
+`[builtin-override] using …/ntdll.dll` appears twice. ntdll gets there because
+`load_ntdll()` builds its path itself and calls `builtin_override_pe_file()` directly;
+every other DLL is resolved from `drive_c/windows/system32`, which
+`WineProcessBridge.m` re-seeds from the app bundle on every launch.
+
+Since that seeding runs *before* the `[wcp]` link pass, a **Wine**-kind package was tried
+next — its `${aarch64}/…` target lands on system32 after the bundle links:
+
+```
+package : Wine FH6-iOS-1.23-comctl32td-aa64-wine kind=wine
+[wcp] 7 enabled package(s): 6 links, 2 failed, 0 environment entries
+```
+
+It did not take effect. `[copy-verify] comctl32.dll: OK, 33 .text pages` is the same 33
+pages the bundle's DLL reports, while the patched build's larger `.text` would not be.
+The second failed link (`1 failed` normally, `2` with this package) is most likely this
+one, but the loader does not say which link fails (`one-failed-link`, section 9.40).
+
+Conclusion: there is no package-only route to a comctl32 override on this title. The
+two options left are both app-side — seed `system32` from the component, or patch the
+shipped DLL in the bundle itself. Neither is a `.wcp` change.
+
+### 16.7 WORKING RECIPE: how to actually load a Wine system DLL
+
+Two independent mistakes made every earlier attempt inert. Both are now known, and the
+image size proves the difference.
+
+**Mistake 1 — wrong package type.** A `Wine-Builtin` package (`pe/<arch>-windows/`,
+dest `pe/...`) is only reachable by `find_builtin_dll`, which FH6 never reaches for
+anything but ntdll. Its `[builtin-any]` probes stay at 0. Use **`type: "Wine"`** with a
+real farm destination instead; the link pass runs after the bundle seeding and wins.
+
+**Mistake 2 — wrong farm.** `${aarch64}` resolves to `system32` in an aarch64 session
+and to `sysaa64` in an ARM64EC one; it is the *aarch64* face. FH6's x86-64 game process
+runs ARM64EC and resolves out of **`${sysarm64ec}`** — `sysx64` in an aarch64 session,
+`system32` in an ARM64EC one. A DLL built for arm64ec must go there.
+
+The recipe:
+
+```json
+{
+  "type": "Wine",
+  "versionName": "<name>",
+  "versionCode": 1,
+  "files": [
+    { "source": "files/lib/wine/arm64ec-windows/comctl32.dll",
+      "target": "${sysarm64ec}/comctl32.dll" }
+  ]
+}
+```
+
+**How to prove it took effect — do not skip this.** Every bundled copy has a distinct
+`SizeOfImage`, so the `[jit-pool] image` line names the file that actually loaded:
+
+| image | `SizeOfImage` | `.text` pages (`copy-verify`) |
+|---|---|---|
+| aarch64 bundle | 0x160000 | 33 |
+| arm64ec bundle | 0x180000 | 35 |
+| **patched arm64ec (TaskDialog)** | **0x190000** | 37 |
+
+Before: `+0x160000 x4, +0x180000 x2`. After installing the package above:
+`+0x160000 x4, +0x190000 x2` and `[wcp] 7 enabled package(s): 6 links`. That is the
+assertion a previous session was missing -- it checked "the game boots", which only
+proves the package is harmless, never that it is live.
+
+**Third trap, non-obvious:** `state.json` is read at session start. Installing a package
+while a launch is already in flight leaves the app using the previous list -- the count
+stays at N and the new link is never made. Install first, then launch, and confirm the
+enabled-package count went up by one before believing anything about the package.
+
+(A `Winlator`-style `type` string would be rejected outright: the app decides the kind
+from the profile's `type` field, so `Wine` is the only value that maps a DLL onto the
+prefix farms for Madeira.)
+
+## 17. The hottest code in FH6 is case-insensitive string comparison
+
+### 17.1 How the call sites were found
+
+`[xp-api-top]` is not a sampler of executing instructions. It is FEX's ring buffer of
+**x64→ARM64EC call targets** (`server_ios.c`, the `fex[400 + ((idx-1-k) & 4095)]`
+histogram), and the number it prints is:
+
+    rate = (x64->EC calls/s) * (this target's share of the sampled window)
+
+So every figure below is a *callee* rate, not an IPC measurement. The whole line is
+scaled by a nine-figure x64→EC call rate, which is why the raw numbers looked
+physically impossible.
+
+`tools/local/pe-rva.py` resolves a `dll+0xRVA` to its containing function. It joins the
+export table with `.pdata`, and it is careful about one thing that first looked like a
+parse failure: **an ARM64EC image carries unwind info only for its native half**, so
+FEX-translated x86-64 code has no `.pdata` entry and code below the first export has no
+export. Reporting that as "outside the image" is wrong; the tool now says which it is.
+
+The hot RVAs resolve as native ARM64EC (`llvm-objdump -d` on the arm64ec image decodes
+them), and they are all string routines:
+
+| RVA | symbol | measured rate |
+|---|---|---|
+| `ucrtbase+0x5e9e4` | `_strnicmp` | 13.4M/s |
+| `ucrtbase+0x17164` | `tolower` | 4.3M/s |
+| `ucrtbase+0x62508` | `memcmp` | 2.8M/s |
+| `ucrtbase+0x5e880` | `strncmp` | 2.1M/s |
+
+### 17.2 The cost was a TLS lookup per character
+
+`_strnicmp_l` (`dlls/msvcrt/string.c`, which `dlls/ucrtbase` builds via
+`PARENTSRC = ../msvcrt`) took the locale-aware branch and called `_tolower_l()` once per
+character **per string**. `_tolower_l(c, NULL)` calls `get_locinfo()`, which is
+`msvcrt_get_thread_data()` (TLS) plus `update_thread_locale()`, before it does the two
+table loads that are the actual work:
+
+```c
+if(locinfo->pctype[c] & _UPPER) return locinfo->pclmap[c];
+return c;
+```
+
+`tolower` at 4.3M/s is that loop body being re-entered.
+
+### 17.3 The fix
+
+`_strnicmp_l` already holds `locinfo`, and the locale cannot change while the loop runs
+(it calls no guest code). The loop now performs the identical table lookup inline.
+`(unsigned char)` guarantees the value is < 256, so this is exactly what `_tolower_l`
+would have returned.
+
+Verified in the built image, not just the source — the `bl _tolower_l` is gone and the
+loop body is now two table loads:
+
+```
+180062fcc: 3840140b    ldrb  w11, [x0], #0x1          // c1
+180062fd0: 786b592c    ldrh  w12, [x9, w11, uxtw #1] // pctype[c1]
+180062fd4: 3600004c    tbz   w12, #0x0, +0xc         // & _UPPER
+180062fd8: 386b490b    ldrb  w11, [x8, w11, uxtw]    // pclmap[c1]
+```
+
+Both RVAs (`tolower` 0x17164, `_strnicmp` 0x5e9e4) are unchanged, so the next log's
+numbers are directly comparable with the table above.
+
+### 17.4 Packaging
+
+`FH6-iOS-1.26-ucrtbase-strnicmp-pe.wcp`, installed and enabled:
+
+    files/lib/wine/arm64ec-windows/ucrtbase.dll -> ${sysarm64ec}/ucrtbase.dll
+
+This needed one fix in `tools/wcp/make-pe-wcp.sh`, which still emitted
+`${system32}` — the exact target that made three comctl32 packages inert (§16.7). It now
+emits `${sysarm64ec}`.
+
+### 17.5 STATUS: built and installed, not yet measured
+
+The change is verified at the machine-code level and the component is verified present,
+enabled and correctly targeted in `state.json`. The on-device delta is **not** measured:
+the session that would have produced it never reached Wine, because pressing Play in
+Madeira's game-details sheet did not fire (see below), so no `[wcp]` pass and no
+`[xp-api-top]` line were produced.
+
+What to check on the next real launch:
+
+* `[wcp]` names the ucrtbase link (proves the new file is the one in use).
+* `[xp-api-top]` should no longer list `ucrtbase.dll+0x5e9e4` / `+0x17164` at the top,
+  and total `x64->EC` calls/s should drop.
+* Frame time and hitch rate against the recorded baseline.
+
+### 17.6 Device-automation note (not a product bug)
+
+Driving the game-details sheet from the Mac failed in a way worth recording: taps land on
+the library (`FORZA` tile, `Run`, `Enable and Run Script` all work) but every element
+**inside the presented sheet** ignores injected touches — `Play`, `Done` and the offline
+chip all did nothing, at every coordinate swept, while the sheet was still in the
+accessibility tree and not marked disabled. Software-injected touches appear not to reach
+the sheet's scene. Real finger input is unaffected.
+
+Two tooling bugs found and fixed along the way, both of which silently produced wrong
+conclusions:
+
+* `iosdev kill-bundle <bundle-id>` never matched anything: `list-processes` reports no
+  bundle identifier at all, only `executableURL`. It printed "no matching process" for an
+  app that was on screen and rendering. It now matches the executable name too.
+* Every AFC path (`app-get`, `app-ls`, `mad-log`) hangs. Two causes: they use
+  `xcrun devicectl`, which reports this device as `unavailable`, and `usbmux` lists the
+  same UDID twice (Network and USB) with the Network entry failing TLS writes. Passing
+  `connection_type="USB"` to `create_using_usbmux` works.
+
+## 18. The stutter is two separate costs, and one of them is now 84% smaller (2026-11-29)
+
+Two independent things were being called "the stutter". Separating them needed the
+per-thread samples (`[thread-sample] ml876`) read *against* the 5 s windows
+(`[perf] ml1108`) rather than on their own.
+
+### 18.1 Swap thrash is real, but it is a background thread
+
+`[thread-sample] ... cpu=72% wait pc=pread+0x8 lr=libntdll_unix.dylib`virtual_locked_pread+0xb4`
+is our own swap reader — not the game streaming its assets. With a 6,143 MB limit and a
+6,059 MB footprint, pages are written to `madeira-swap.bin` and read back, and the read
+side burns most of a core.
+
+It is a *cost*, not the blocker: the sample sits next to a healthy 30 fps window, and the
+GPU is idle (2 ms/frame) while it runs. So it does not by itself explain a slow frame; it
+explains the power and CPU bill. `MADEIRA_SWAP_HEAT=2` is the built-in defence (it keeps
+sizes that get re-read resident instead of re-swapping them), measured present in the
+deployed unix half (4 references in `unixhalf-ml2150-poolwin-native.wcp`), but it is off by
+default and its ram-holding threshold (`MADEIRA_SWAP_HEAT_FP_MB`, default 6656) is above
+this device's limit, so at 6,143 MB it would hold pages until jetsam.
+
+### 18.2 The wineserver storm is the frame-time cost, and it was fixable in the config
+
+`[srv-req] ml1055` named the storm exactly:
+
+```
+last 200000 requests in 2.6 s: req29=93785 req41=90913 req31=11046 req21=923
+```
+
+resolved through `wine/server/request_trace.h` `req_names[]`:
+
+| opcode | name | rate |
+| --- | --- | --- |
+| req29 | `select` | ~36,000/s |
+| req41 | `release_semaphore` | ~35,000/s |
+| req31 | `event_op` | ~4,200/s |
+| req21 | `close_handle` | ~350/s |
+
+Both heavy hitters came from **one thread** (tid 015c) as a release-then-wait pair, i.e. a
+producer/consumer handshake paying two full server round trips per iteration. The select
+shape census says what it is: `all of many 58807 ... with a semaphore` — `SELECT_WAIT_ALL`
+over semaphores.
+
+The launch log explains why fastsync could not absorb it:
+
+```
+[dock-game-scm] this session starts the service manager: madsync off for this session only
+[dock-game-scm] fastsync for this session in madsync's place (MADEIRA_FASTSYNC=auto)
+```
+
+madsync was off for the session (one-time installers), so fastsync ran instead — but
+`MADEIRA_FASTSYNC_SEM` is **off by default**, and `madeira_fast_sem_release()` returns MISS
+unless it is on (`wine/dlls/ntdll/unix/sync.c:1628`). The storm was made of semaphores, so
+the fast path could structurally never take it.
+
+Setting `env.MADEIRA_FASTSYNC_SEM = 1` (the per-game "fast semaphore waits" toggle already
+in the library UI) took the client-side release path. Measured on the next run, same build:
+
+| metric | before | after | change |
+| --- | --- | --- | --- |
+| server requests | 76,036/s | 12,243/s | **−84%** |
+| QPC syscalls | 36,921/s | 8,913/s | −76% |
+| thread alerts | 13,294 wakes/s | 4,509 wakes/s | −66% |
+| faults | 0 | 0 | — |
+
+At ~20 µs a round trip, ~64,000 fewer requests/s is roughly 1.3 s of CPU per second — more
+than a whole core on a phone. No faults, no new log errors.
+
+Caveats, stated so this is not oversold:
+
+* FPS windows are not directly comparable between the two runs (different game moments).
+  The measured effect is the request/QPC rate, which is unambiguous; the frame-time effect
+  is expected but not isolated, because both runs still ended at the memory wall
+  (6,059 of 6,143 MB) before a long steady-state window existed.
+* The remaining `SELECT_WAIT_ALL`-over-semaphores selects (~58k of the window) are still
+  server round trips: fastsync answers *single* non-alertable waits only. Taking those
+  would be a code change in `madeira_fastsync`, not a switch.
+* This is a client `madeira.cfg` change, not a build change. To ship it for FH6 it belongs
+  in `GameRecommendations` as `semaphoreFastPath: true`; FH6 has no entry there yet.
+
+### 18.3 The memory ceiling is still the binding constraint
+
+Every recent run ends the same way, with no fault and no trace:
+
+```
+[wmt] ml1075 video budget now 2643 MB (base 4096, footprint 6059 of 6143 MB)
+```
+
+Measured ceilings on this device (iPhone 17 Pro, iOS 27.0.1, `hw.memsize` 11,722 MB):
+
+| install route | `os_proc_available_memory` | effective limit |
+| --- | --- | --- |
+| native app, plain wildcard profile | 3,374 MB | ~3.4 GB |
+| LiveContainer guest (today) | — | **6,143 MB** |
+
+The difference is one entitlement, `com.apple.developer.kernel.increased-memory-limit`.
+LiveContainer's own profile carries it (valid to Oct 2027, includes this UDID) and guests
+inherit it; the wildcard profile does not, and signing with the entitlement against it is
+rejected at install with `0xe8008015`. Xcode cannot provision it either (`Entitlement
+com.apple.developer.kernel.increased-memory-limit ... could not be included in profile`).
+`tools/madeira-sign` therefore asks Apple's bundleIds API for the capability the way the
+sidebar loaders do (`INCREASED_MEMORY_LIMIT`, `isideload 0.5.2`
+`add_increased_memory_limit`), then signs with the memory entitlement on.
+
+If that succeeds the app also becomes a *native* app declaring
+`GCSupportsGameMode = true` / `public.app-category.games`, which is what Game Mode keys on
+— inside LiveContainer iOS sees LiveContainer's category, so Game Mode's higher limit is
+presumably never granted today. Native + Game Mode + a working donor pool (the
+`MadeiraMemoryHost.appex` lookup only resolves for a natively installed app) is the
+combination that would move the wall rather than shuffle around under it.
+
+## 19. The L1-miss verdict was measuring a cumulative counter against one window (2026-11-29)
+
+The `[l1-miss]` line exists to answer one question: does ONE guest RIP hold the L1-miss storm
+(a path that skips L1) or do many (aliasing / resize churn)? The two readings need opposite
+fixes, so the line asserts its verdict outright. It was asserting it from the wrong number.
+
+`Buckets[64]` accumulate for the whole session, but the share was computed as
+`100 * N0 / 1048576` — the numerator cumulative, the denominator one window. On device that
+printed:
+
+    [l1-miss] ml1431 top bucket holds 3036.9% of the last 2^20 misses (ONE RIP dominates ...)
+
+A share above 100% is the tell: `N0` was ~31.8M at that print. The verdict beside it was just
+as unsound — the test was `N0 > 524288`, and a cumulative counter passes that a few minutes
+into any run regardless of the workload. So "the block re-enters through a path that skips L1"
+was a conclusion the instrument was structurally incapable of reaching.
+
+`0004-l1-miss-buckets-per-window.patch` keeps a snapshot and reports the **delta** since the
+previous print, with the summed delta as the denominator (concurrent misses race the 2^20
+tick; this is what the buckets actually saw, so shares are self-consistent and <=100% by
+construction). `0x{:x}x{}` is also fixed — it printed `0x7071410000x31844199` with the address
+and the count run together.
+
+**Replaying the same device log through the corrected formula** (consecutive prints are exactly
+one window apart, so the deltas are the true per-window counts):
+
+| misses so far | true window share | old verdict | corrected verdict |
+| --- | --- | --- | --- |
+| 3.1M – 15.7M | 53 – 99% | ONE RIP dominates | ONE RIP dominates |
+| 16.8M – 19.9M | 28 – 48% | ONE RIP dominates | no single RIP dominates |
+| 20.9M – 37.7M | 45 – 99% | ONE RIP dominates | ONE RIP dominates |
+| 39.8M – 49.3M | **21 – 61%** | ONE RIP dominates | mostly no single RIP |
+
+So the question was worth asking and the answer is not constant: a single RIP really does hold
+up to 98.9% of the window for the first ~40M misses, and the concentration then collapses to
+21–47% for much of the rest of the run. The cumulative counter reported the early regime
+forever, which is why the log always looked the same. The regime change is now visible, and it
+is the thing to explain next — whether the late window is the 2 MB congruence the source
+comment warns about (L1 indexed by `(RIP >> 4) & (Entries - 1)`, 128K-entry cap, 184 MB binary)
+or resize churn.
+
+The patch is byte-identical to what was built: reverting the working tree and letting
+`build/fex-patches/apply.sh` re-apply it reproduces
+`shasum -a 256 LookupCache.h = cd4dc598f1fa599d7295ed9cf4b05540efd5d431e4dd023b83fb07714d76569e`,
+so `app/Madeira/arm64ec-windows/xtajit64.dll` and `dist/ml1431c-l1miss-window-fex.wcp` are that
+source.
+
+**Confirmed on device** (`dist/ml1431c-l1miss-window-fex.wcp` installed over AFC, then a run
+through `tools/local/dev-run-fh6.sh`; it auto-disabled `ml1449-chaingrowth-fex`, which writes
+the same `xtajit64.dll`). The line now reads:
+
+    [l1-miss] ml1124 17825792 L1 misses total, 177399/s over the last 2^20;
+              top miss_rip[0]=0x7070780000 (216011) miss_rip[1]=0x7070790080 (155059) crc=0
+    [l1-miss] ml1431 top bucket holds 20.6% of 1048576 window misses
+              (no single RIP dominates (uniform over 64 buckets would be 1.6%):
+               suspect many-RIP aliasing or resize churn)
+
+Three things are now checkable where they were not before: the denominator is exactly one
+window (`1048575`–`1048577` across prints, the ±1 being the concurrent-miss race), every share
+is ≤100%, and the printed counts agree with the share (`216011 / 1048576 = 20.6%`). The verdict
+for this run is **no single RIP dominates** — shares of 14.8, 15.6, 20.6, 21.3 and 21.6% across
+five windows — and the per-RIP counts corroborate it directly: the top two RIPs hold 216011 and
+155059 of ~1.05M misses, so the load is genuinely spread over several RIPs.
+
+Two consequences for the next step. First, the old "path that skips L1" reading does not hold
+for a menu-and-load run like this one, so the aliasing/churn branch the source comment describes
+is the live hypothesis: `0x7070780000` and `0x7070790080` are 64 KiB+ apart and both lead, which
+is the shape a congruent-pair eviction makes. Second, `crc=0` on every one of these prints means
+none of the misses arrive through `ValidateCRC`, so `FEX_SMCCHECKS` revalidation is *not* what
+evicts them — that half of ml1340's open question is answered: chunk-granular SMC invalidation
+would not fix this.
+
+Note the scope: this run reached load/menus and executed ~17.8M block lookups, which is enough
+to validate the instrument, but it is not an FPS measurement and the earlier replay table above
+comes from a different, longer run. The two disagree on dominance over their first ~18M misses
+(53–99% there, 15–22% here), so dominance is workload-dependent and must be read per run rather
+than assumed.
+
+## 20. The single worst stall in a load session is a GPU hold on a nearly empty command buffer (2026-11-29)
+
+The `ml1439` instrumentation printed four "slow command buffer" events in the 5-minute
+load-and-menu run behind section 19, and all four cleared the same test: **the GPU held the
+whole time**. That is the opposite of the steady-state profile in section 18, where the GPU
+does 2–3 ms/frame while the CPU sits in swap reads, so it is worth separating.
+
+| gpu ms | lists | commands | µs per command | cpu waited |
+| --- | --- | --- | --- | --- |
+| **3960.3** | **3** | **177** | **22,374** | 0.0 ms |
+| 125.9 | 26 | 9193 | 13.7 | 22.7 ms |
+| 155.1 | 26 | 8639 | 18.0 | 24.5 ms |
+| 234.4 | 26 | 9006 | 26.0 | 11.2 ms |
+
+The three ordinary events are throughput-limited and their per-command cost is uniform
+(14–26 µs), which is what a busy GPU looks like. The 3.96-second event is not: 177 commands
+should cost ~3 ms at that rate, and instead each command averaged 22 ms — about 1000× the
+others. The CPU did not wait on it at all (0.0 ms), so nothing on the guest side was blocking.
+That shape is a one-time cost paid *per command* — shader/pipeline compilation, a residency
+commit or a large first-use allocation — rather than draws.
+
+Supporting that reading, the same window printed `ml1410 residency commit 35.1ms carrying
+92 MB (1539 members in the set, 1651 added total)`, i.e. residency work was being added at the
+time. It is a single event, so this is an observation and not yet a measured cause: the next
+step is to correlate `ml1439` events against the PSO-creation and residency counters on a run
+that reaches gameplay, where section 18's steady state applies.
+
+Scope note: this run was 5 minutes of load/menus with 12,470 presents and 94 hitches. It
+validates the instruments and localises the worst single stall, but it is not a gameplay FPS
+measurement.
+
+## 21. Cutting FEX recompiles by 18% did not reduce hitches (2026-11-29, measured)
+
+Section 18's strongest predictor was compiles: `corr(fps, compiles) = -0.59`, and
+`corr(fps, compiles | draws held) = -0.50`. So the obvious lever was to stop the recompiles.
+There is a real mechanism for them in this fork: the code-buffer chain defaults to **128 MB**
+on iOS (four 32 MB generations, `CPUBackend.cpp`), and on reaching it the caller *starts a new
+chain*, which **clears the code cache** — every block then recompiles. `c16` hit that path four
+times.
+
+`FEX_CODE_BUDGET_MB` is an env override, so this was A/B'd with **no rebuild**, on the same
+`xtajit64.dll` (the ml1431c build), with the 85-key verified config plus one key.
+
+| metric | 128 MB (c16) | 256 MB | change |
+| --- | --- | --- | --- |
+| code-buffer clears | 4 in 3320 windows | 3 in 4078 windows | −37% per window |
+| compiles | 330,313 (99.5/window) | 332,143 (81.4/window) | **−18% per window** |
+| hitches | 72 in 3320 windows (0.0217/w) | 86 in 4078 windows (0.0211/w) | −3%, **unchanged** |
+| peak footprint | 6048 MB | 5941 MB | not worse |
+
+The knob demonstrably applied (`[code-buffer] rollover ... budget=256MB` in the log), so this is
+not a case of the config silently not taking. An 18% reduction in compile volume bought no
+measurable hitch relief.
+
+**That is the useful part.** It means the correlation with compiles is not a volume effect, and
+the plans that follow from "compiles cause the stutter" — a cross-run block cache, a bigger code
+budget, fewer clears — should not be expected to fix it. Either the cost is concentrated in a
+particular class of compile (cold-path bursts, one bad RIP) rather than summed volume, or compiles
+co-vary with the real cause. The next measurement should classify compiles rather than count them:
+`[CB_COMPILE]` already stores `top_rip[0..2]`, so correlate hitch frames against *which* RIPs
+compiled in that window, not how many.
+
+Caveats: the two runs are different sessions of different length (3320 vs 4078 windows), so this
+is not a controlled A/B and the hitch comparison has that noise; only per-window rates are being
+compared. The setting was reverted afterwards to keep the pinned baseline (85 keys + FASTSYNC_SEM)
+intact — it is a documented knob, not an adopted default.
+
+## 22. A boot hang with a live render link: the guest runs for minutes and never presents (2026-11-29)
+
+A launch at 20:18 stalled **990 s** and had to be killed by hand. It is a failure mode distinct
+from the documented boot crashes (16 faults, wild RSP): here the guest starts successfully and
+keeps executing, but never produces a frame.
+
+The log states it plainly, and the promotion line is the discriminator:
+
+    [promote] link ran 601 ticks in 10.0 s = 60.0 Hz (mean 16.7 ms, longest gap 16.7 ms, target 17 ms)
+              | game presents +0 (STALLED 990.2 s: the link is live, the title is not presenting)
+
+So the display link is healthy and on time; the guest simply never presents. FH6's own overlay
+agreed (`STALL 970s`, `GPU 1%`). Two things this is *not*:
+
+- **Not memory.** `[footprint] phys=1206 MB (peak 1488)` — nowhere near the 6144 MB ceiling, with
+  691 MB compressed and 581 MB external.
+- **Not a regression from the session's changes.** The config dump differs in **0 of 86 keys**
+  against `c16`, a run that presented 5,087 frames, and the component set matches (`[wcp] 8
+  enabled package(s): 7 links, 2 failed` appears in the good run as well, so those two failed
+  links are background noise, not the cause). Same inputs, different outcome: this is flakiness,
+  consistent with the recorded rule that rapid relaunches on this device produce boot failures
+  that mimic regressions.
+
+  *Correction, recorded because the first version of this section got it wrong:* the comparison
+  was first run against `/tmp/fh6-run.txt`, which `dev-run-fh6.sh` overwrites on every launch —
+  at that point it was the hung session itself (both logs span 20:18, both have zero `ml1108`
+  windows), so the claim rested on comparing the hang to itself. It was re-run against `c15`/`c16`,
+  which are genuinely good sessions, and the 0-of-86 result held. The conclusion was right; the
+  evidence was not, until re-checked.
+
+What the guest was doing instead of presenting: the API sampler read
+`xaudio2_9.dll+0x309a4=2827/s user32.dll+0x4b324=1623/s`, i.e. spinning in audio and user32 calls
+with `parked=436` waiters and a live stamp holder (`[stamp-set] LIVE S-holder tid=01c4`). Not
+enough on its own to name the blocking call, but it is not a GPU or memory stall.
+
+**This changes how `presents=0` must be read.** The earlier rule — "FH6 can take 120 s+ before its
+first present, do not call it a crash" — is still right, but insufficient on its own: a session can
+also be permanently hung. The two signals that separate them are already in the log, and the
+measured values bracket the cases exactly:
+
+| log | max `STALLED` | `ml1108` perf windows | verdict |
+| --- | --- | --- | --- |
+| `c15` (good) | 10.0 | 25 | cold start / healthy |
+| `c16` (good) | 10.0 | 20 | cold start / healthy |
+| 20:18 run | **990.2** | **0** | hung |
+
+Both signals are required, and that is what makes the test safe: a healthy cold start also has no
+`ml1108` window yet, but its `STALLED` counter stays at 10 s while the link waits, so it cannot
+reach the limit. Grep the `STALLED` that the *promote* line reports — not `detach-wait: presents=`,
+whose count is a stale cross-session figure (it read 61 on the hung run and would have suppressed
+the kill).
+
+`dev-run-fh6.sh` now enforces this (`watch_run`): during the wait it polls the log, and on
+`STALLED >= MADEIRA_STALL_LIMIT` (default 200) with zero perf windows it kills LiveContainer and
+relaunches **once**, aborting if the relaunch is also hung rather than looping. The rule was
+verified by replaying it over all three logs above: no false positive on the two good runs, fires
+on the hung one.
+
+## 23. Both online instruments were silently inert, and the jetsam death has a GPU number on it (2026-11-29, measured on device)
+
+Two runs at 21:19 and 21:44, same installed stack. The first died of jetsam
+during world load; the second reached the main menu and then stalled in load.
+Neither produced a single `[http-inet]` or `[http]` line, and the reason is not
+"no traffic" — it is that neither instrument was ever installed where the guest
+looks.
+
+### 23.1 The farm bug: two packages, both on `${system32}`
+
+`docs/CURRENT-STATE.md` (fh6-fex-ios) records the measured rule: an x86-64 guest
+running under FEX in an aarch64 session resolves its imports through `sysx64`,
+and `${sysarm64ec}` is the token that follows the farm to wherever the guest
+actually looks. `WineProcessBridge.m:981-989` is the code: `${sysarm64ec}`
+resolves to `${sysx64}` in an aarch64 session (`${system32}` in an ARM64EC one),
+and is *also* mirrored into system32 at line 1025-1029. A plain `${system32}`
+gets no such mirroring in the other direction.
+
+Both online instruments shipped on `${system32}`:
+
+| package | target | instrument tag |
+|---|---|---|
+| `ml1438-httpsum-pe` | `${system32}/winhttp.dll` | `[http]` |
+| `ml1443-wininet-httpsum-pe` | `${system32}/wininet.dll` | `[http-inet]` |
+
+`tools/wcp/make-pe-wcp.sh` now defaults to `${sysarm64ec}` and its header records
+that three comctl32 packages built the old way "were installed, enabled and never
+loaded". These two were built before that fix and carried the same defect. So
+§9.72's conclusion ("the traffic exists and the thing watching for it was looking
+at a module the title does not use") was one layer too shallow: fixing the
+*module* (winhttp → wininet) did not help, because the *path* was wrong too.
+
+### 23.2 Why §9.72's SizeOfImage proof could not work
+
+§9.72 establishes liveness from `image 0x71eb670000+0xb0000 (winhttp.dll)`
+matching the packaged module's `SizeOfImage = 0xb0000`. That is not
+discriminating: **the bundle's own `arm64ec-windows/winhttp.dll` is also
+`0xb0000`**, because it is the same build. Same for wininet — the packaged
+`0xf0000` equals the bundle's `arm64ec-windows` copy exactly. A size test can
+only prove a *different* build loaded; it cannot prove an instrumented build
+with identical layout loaded.
+
+What does discriminate is content: the packaged DLLs contain the tag,
+`strings app/Madeira/arm64ec-windows/winhttp.dll | grep -c '^\[http\]' -> 0`
+against the packaged copy's `1`. Any future claim about an instrument being live
+should be made against that, not against a size.
+
+### 23.3 Repackaged
+
+`dist/ml1438b-httpsum-sysarm64ec-pe.wcp` and
+`dist/ml1443b-wininet-httpsum-sysarm64ec-pe.wcp` are the same DLLs retargeted to
+`${sysarm64ec}/`, installed and enabled, and confirmed imported on the next
+launch:
+
+```
+[wcp] imported ml1438b-httpsum-sysarm64ec-pe-wine type=Wine files=1 links=1
+[wcp] imported ml1443b-wininet-httpsum-sysarm64ec-pe-wine type=Wine files=1 links=1
+```
+
+**Not yet a verdict.** That run reached the main menu and then stalled in world
+load, and sign-in traffic needs a session that gets past it, so the `[http-inet]`
+question is still open — but it is now open for a reason that can be tested
+instead of one that could not.
+
+**Diagnostic gap.** `[wcp] 9 enabled package(s): 8 links, 2 failed` never names
+which two failed. It appears in good runs too, so it is known background noise,
+but the line cannot distinguish "the usual two" from "the instrument". Worth
+itemising.
+
+### 23.4 The jetsam death, with the GPU number that explains it
+
+The 21:19 run was killed by jetsam at **5723 MB** of the 6144 MB limit (log stops
+mid-write, no crash report, no memory warning — a hard kill, not a graceful
+exit). The last perf window before it:
+
+```
+[perf] ml1108 6.2s: presents=24 (3.9 fps) gpu_busy=3851ms (62% of wall) per-frame: gpu 160.4ms
+```
+
+160.4 ms of GPU work per frame. The same run's earlier windows were 2.2–8.1 ms,
+so this is a **20–70x** jump, not a gradual creep — and it is the largest
+per-frame GPU figure recorded on this title.
+
+Two instrument readings sit beside it and disagree in a way worth keeping:
+
+```
+[wmt] ml1075 video budget now 3472 MB (footprint 5231 of 6144 MB, donated 0 MB)
+[madeira-d3d12] ml1150 Metal currentAllocatedSize 5488 MB
+[madeira-d3d12] metal-gap: Metal 5488 MB = ... + the rest 1456 MB
+```
+
+The budget the layer *advertised* to the guest had been trimmed to 3472 MB, while
+Metal's own `currentAllocatedSize` was 5488 MB — 2.0 GB over what the guest was
+told it had. The gap term "the rest" (placement heaps, libraries, driver objects,
+everything the layer does not categorise) **tripled** from 507 MB to 1456 MB
+during the same run. So the collapse has a memory signature the layer can see and
+does not currently act on: the guest's view and Metal's reality diverged by 2 GB
+while frames were getting 20x more expensive.
+
+`donated 0 MB` is not a defect — `donor-pool-mb` defaults to **Off** and this
+`madeira.cfg` does not set it. It does **not**, however, mark a lever that is
+available here. §9.6x's own note is decisive: the donor pool's
+`MadeiraMemoryHost.appex` lookup "only resolves for a natively installed app",
+and this session runs inside LiveContainer, so the extension cannot be started
+and the pool cannot engage at all. Raising `donor-pool-mb` in this environment
+would produce `donated 0 MB` again, not headroom. The donor pool is a *native*
+install lever, not a LiveContainer one — do not spend a run on it here.
+
+**The real mechanism of the divergence is that the trim is advisory.** `ml1075`
+(and `ml1103`'s `vram-trim-mb`) computes a diminished number and *reports* it as
+DXGI's budget; nothing in the layer evicts to enforce it. The comment above the
+function is explicit about the intent — "On Windows, DXGI's budget MOVES under
+memory pressure and RAGE trims its texture pool when it shrinks" — so the guest
+is expected to react. In this run it did not react far enough: the advertised
+budget fell to 3472 MB while Metal grew to 5488 MB, a **2.0 GB overshoot of the
+guest's own advertised budget**, and then jetsam killed the process. An advisory
+budget is the correct DXGI semantic; the consequence is that an overrun like
+this is invisible unless someone subtracts two lines from different log sections.
+
+That is the instrument this leaves owed: one line stating advertised-vs-actual
+and flagging the overshoot, so "the guest ignored its budget" is a reading and
+not an inference. Enforcing it layer-side would mean evicting live resources,
+which needs residency knowledge the layer does not have, so the measurement has
+to come before any such change.
+
+**Implemented as `ml1453` (§24).** The line is now
+
+```
+[wmt] ml1453 OVER BUDGET: Metal holds 5488 MB, last advertised 3472 MB, overshoot 2016 MB (... budget queried 37 time(s))
+```
+
+and it needs no subtraction by hand. It reads the advertised value that `ml1075`
+recorded rather than calling `ml1075` again, because that function counts its own
+callers and its comment says the count is the evidence for whether the game polls
+at all — a census that polled it would destroy that reading.
+
+
+
+## 24. Editing `dxmt/` source and building the app is a silent no-op (2026-11-29)
+
+`ml1453` was written into `dxmt/src/winemetal/unix/winemetal_unix.c`, the app was
+rebuilt, and the build reported `BUILD SUCCEEDED` — **and the instrument was not in
+the binary at all**. The Xcode project does not compile that file. It links
+`app/Madeira/libdxmt_combined.a`, a prebuilt static archive produced by
+`tools/build/build-dxmt-ios.sh`, and nothing in the app build depends on the
+archive's inputs. So `ml1453` had to be built twice: once into the archive, once
+into the app.
+
+This is the same failure shape as every inert instrument on this title — `ml1438`
+and `ml1443` linked into the wrong farm, the 16-slot histogram reporting `n=1`,
+the cumulative L1-miss denominator — except that here the *edit* silently did not
+happen, which is the cheapest possible version of the bug to avoid and the most
+expensive to notice later.
+
+`dxmt` is a submodule (willfaust/dxmt, branch `ios-port`), so its changes commit
+there, not in the app repo.
+
+**How it was caught:** grepping the built artifact for the format string.
+
+```
+$ strings -a Madeira.app/Madeira.debug.dylib | grep -c 'ml1453 OVER BUDGET'
+0        # before rebuilding the archive
+1        # after tools/build/build-dxmt-ios.sh
+```
+
+Note `Madeira` alone (the thin stub) never contains these strings; the code lives
+in `Madeira.debug.dylib`, so grepping the wrong file reads as a miss.
+
+**Pinned** by `tests/host/check-dxmt-archive-current.py`: it scans every
+`fprintf(stderr, ...)` in `winemetal_unix.c`, collects the tagged instrument
+literals (currently 8), and requires each signature to be present in
+`libdxmt_combined.a`. Mutation-tested — adding an `ml9999` instrument to the
+source without rebuilding the archive fails it, which is exactly the mistake that
+was made here. The signature is the literal up to its first backslash, because
+`\n` is a newline byte in the object file and the raw literal text is not.
+
+Other build-order gotchas worth remembering alongside it:
+* `app/Madeira/libdxmt_combined.a` is **gitignored** — it is a build artifact, so a
+  fresh checkout must run `tools/build/build-dxmt-ios.sh` before the app build, or
+  the app will build against whatever archive happens to be present.
+* the archive is 84 MB, so the gate reads it once; it takes ~0.2 s.
+
+## 25. The JIT pool BRK is unanswered when StikDebug is not attached in the window (2026-11-30)
+
+A run after reinstalling the app could not start: Play reached the pool
+allocation, the process raised its BRK, and the log shows it suspended for
+**38.59 s** before giving up:
+
+```
+[jit-debugger] the pool request was not answered: no debugger is attached.
+BRK suspension lasted 38.59s
+JIT pool allocation FAILED — not starting Wine.
+```
+
+So the failure is not the pool request itself (that mechanism is unchanged and
+worked in the 21:19 baseline, which logged `Allocating 896MB JIT pool via
+debugger...`). It is that **nothing was attached to answer the BRK**.
+
+Two readings were wrong before this was understood, both worth keeping:
+
+1. **`allow-jit: false` is not the blocker.** It is printed in the *successful*
+   21:19 and 21:44 baselines too, and `get-task-allow=1 cs-debugged=1
+   debugger-attached=1` sits on the next line. The entitlement is absent by
+   design inside LiveContainer; JIT comes from the debugger instead.
+
+2. **A missing `madeira.cfg` line does not mean the config is gone.** The
+   `[21:19:58] madeira.cfg: ...` line is emitted when the **game session**
+   starts, not at app start. A run that is refused at Play logs zero cfg lines
+   while the file is present and correct. Confirm with the file's own bytes
+   (`afc` read-back), not with that log line.
+
+**Real defect found:** `StikJITHelper.isAvailable` is
+`UIApplication.shared.canOpenURL("stikdebug://enable-jit")`. Inside LiveContainer
+that returns **false even though the scheme works** — the JIT setup sheet shows
+StikDebug "Not detected / Unavailable" while the very same URL demonstrably
+opens StikDebug. The sheet therefore refuses the one method that can work in a
+guest. `canOpenURL` is the wrong probe here: it answers "is this scheme declared
+for me", not "can this URL be opened". The fix is to treat cannot-detect as
+unknown and attempt the open, reporting the real result from the attach rather
+than from a pre-flight that cannot see the host's app.
+
+The intended LiveContainer flow (per `claimPoolWhileTraced`'s own comment) is:
+LiveContainer's StikDebug script attaches to the **LiveContainer** process, sets
+CS_DEBUGGED across the tree, and leaves; Madeira must claim its pool **inside
+that window**, because a later Play request is a BRK with nothing to answer it.
+A reinstall changes the signature LiveContainer carries, so this window is worth
+re-checking after every reinstall before blaming the game side.
+
+## 26. The audio backtrack is the position clock, and the fallback runs 5 s ahead (2026-11-30, measured on device)
+
+Reported symptom: **audio can backtrack / replay a segment**. Two candidates were in
+`build/ntdll-unix/audio_null_ios.c`, and the instruments now separate them.
+
+### 26.1 It is not the ring
+
+`ios_mix_stream` takes `play` and `wr` and mixes `(play + n) % cap`. When a `Reset()`
+lands between the two cursor stores, or `ios_stream_drain` advances `play_pos` while the
+AudioUnit is still delivering, `play_pos` is briefly **past** `write_pos`; the unsigned
+difference wraps to ~2^64, the `avail < need` clamp never bites, and the mixer reads frames
+the writer has not produced yet — which modulo the ring is OLD audio. That is a literal
+replay, so it stayed a candidate. Measured on the run below:
+
+    clamped 0 samples; past-write 0, ring-lap 0 passes
+
+Zero, in every window. The ordering guard is in place (empty ring, not a wrapped one, and
+padding reports empty rather than full), but **the ring is not what the player hears**.
+
+### 26.2 It is the clock, and the size of the defect is ~5 s
+
+`GetPosition` is what drives FMOD's clock. It used to answer from two independent sources:
+
+* live  -> `play_pos`, frames the RT callback actually consumed
+* not live -> `elapsed_frames()`, wall-clock synthesis from `start_mach`
+
+Those are not continuous **and they are not close**. Measured, with `ml1461` printing
+`play_pos - elapsed_frames` whenever the gap exceeds 100 ms:
+
+    ml1461 clocks: source flips 0 (now live), play_pos minus elapsed_frames -5133.5 ms at 48000 Hz
+    ml1461 clocks: source flips 0 (now live), play_pos minus elapsed_frames -6229.2 ms at 48000 Hz
+
+Over the run: **-170.4 ms to -6229.2 ms, 50 samples**. The synthesis counts wall time,
+including every interval where the endpoint was not consuming (load, underrun,
+interruption), so it runs ahead of the real hardware count and keeps going. A single flip
+to the fallback therefore steps the position the game sees **forward** by up to 6 s, and the
+flip back steps it **backward** by the same amount. FMOD and
+`ISpatialAudioObjectRenderStream` read a rewinding clock as their timeline going back and
+re-render/re-submit: heard as backtracking.
+
+`source flips 0` in this run is why `ml1460` reported nothing: the defect needs an
+interruption, a media-services reset or a route change to switch sources, and this run had
+none. The fix does not depend on reproducing that: it removes the discontinuity.
+
+### 26.3 The fix
+
+One reported clock (`pos_reported`), and:
+
+* the live answer is monotonic-hard: an answer below the last one is held at the last one,
+  counted and sized in `ml1460` (a stall is tolerated by an audio engine, a rewind is not);
+* the fallback is **re-anchored at the live value on every live answer** (`fb_frames`,
+  `fb_mach`), so the two sources can never diverge by more than one polling interval, and
+  switching between them cannot step the number at all;
+* `Reset()` still restarts at 0, because that is WASAPI's contract and the game asked.
+
+The arithmetic lives in `build/ntdll-unix/audio_clock_guard.h` and
+`tests/host/test-audio-clock-guard.c` asserts it on the host, including the monotonic
+property over 1000 source flips. Mutation-tested: restoring the old expressions fails on the
+first wrap case.
+
+### 26.4 A second, different audio defect this run did show
+
+In gameplay the endpoint genuinely runs short — `device short 1075.0 ms in 215 of 2001
+passes`, `1095.0 ms in 219 of 2000`, with the client writing only **89.7 %** of real time.
+That is missing audio (dropouts/crackle), not a repeated segment, and it is the client not
+keeping up at 17–21 fps in the garage, not the clock. Keep the two apart: `ml1230`'s
+`device short` is the dropout number, `ml1460`/`ml1461` are the rewind numbers.
+
+### 26.5 Why the fix was invisible for two runs: the unix half is a PACKAGE channel
+
+The audio code was rebuilt into `app/Madeira/libntdll_unix.a` and into
+`Madeira.debug.dylib` — and not one `ml1460` line ever appeared. `UnixHalf.install()` had
+loaded
+
+    [unix-half] component half INSTALLED from .../Components/unixhalf-ml2150-poolwin-native-native/files/libntdll_unix.dylib
+
+and when a component provides a half, the linked archive is **not used at all**
+(`componentLoaded = true`). So two "clean" audio runs measured the previous build. This is
+the same trap as the dxmt archive (section 24), one layer up: **the source, the linked
+archive and the loaded image are three different things**, and only the third one runs.
+
+The channel is `tools/wcp/make-native-wcp.sh <name> <libntdll_unix.dylib>` then
+`tools/local/wcp-install-offline.py <pkg> --enable`; the installer disables the previous
+half automatically because both write `files/libntdll_unix.dylib`, and `UnixHalf` picks the
+newest enabled native component. Verified in the log before trusting a run:
+
+    unixhalf-ml1460-clock-native-native/files/libntdll_unix.dylib (with bundled wineserver)
+
+### 26.6 Follow-up on section 25: the start-up claim had no caller at all
+
+The paragraph above says Madeira "must claim its pool inside that window". It was not
+doing so: commit `9b468c77` removed the single call site with the rationale that "the pool
+sizing comes from the launch/game config at Play now". That is true for a **native** install,
+where Play can drive StikDebug and size the pool to the game; it is false inside
+LiveContainer, where Play finds `CS_DEBUGGED` set and no debugger, and the pool's `BRK` is
+never answered — 38.59 s of suspension, then `JIT pool allocation FAILED — not starting
+Wine`.
+
+`claimPoolWhileTraced` survived as a definition with no caller, which reads as working code
+to every reader and every compiler. Restored at app start, dispatched off the main thread,
+and measured on device **twice**:
+
+    [jit-early] debugger is attached at start-up: claiming the JIT pool now, ...
+    [jit-early] pool claimed at start-up: RX=0x148000000 RW=0x7000000000 895MB
+
+`tests/host/check-jit-early-pool-wired.py` pins it (call exists, in `MadeiraApp`, off the
+main thread), mutation-tested by **deleting** the call rather than renaming it — a rename
+keeps the substring, so a text search would still "find" it and the mutation would prove
+nothing.
+
+## 27. `async-submit` moves the D3D12 caller cost, it does not remove it (2026-11-30, measured on device)
+
+`async-submit = 1` had been in `configs/madeira.fh6-verified.cfg` since the baseline was
+pinned, with no measurement behind it, and the first gameplay window made it look like a
+net loss: `[perf] ml1120` reported `worker busy 15.4 ms ... list Reset waits 11.3 ms (4.0)`
+— i.e. the game thread appeared to spend ~80 % of the worker's busy time *waiting* in
+`list_Reset`. The proposed fix was `async-submit = 0`, so that `mad_ecl_run` replays inline
+on the calling thread and `list_Reset` has nothing to wait for.
+
+### 27.1 What the switch actually changes
+
+Both arms were run on the same device with a config diff of **exactly one key** — the live
+device config was verified byte-identical to the pinned file before the edit
+(`85 keys, 0 differences`), so this is a true single-variable A/B. Gameplay is defined as
+every `ml1108` window below 50 fps, because the menus hold a steady 60.
+
+**Measurement caveat, added after the fact.** The "cooling" between these two arms did not
+cool anything: nothing stopped Forza Horizon 6, and `fh6-thermal.py` reports READY on the
+strength of *charging* having resumed, which a 5 V brick does happily while powering a
+17 fps game. So both arms ran hot. That does not rescue or damage the conclusion — the two
+arms got the same treatment, the difference was not significant, and a hot device would if
+anything make the means *noisier*, not selectively faster in one arm — but **the absolute
+fps figures below are a hot-device baseline and must not be quoted as what this title
+does.** Read the two right-hand columns as a paired comparison on equal footing, and read
+the two millisecond columns, which are process-internal and independent of device
+temperature, as the real result. `tools/local/fh6-cool.py` now exists so the documented
+">=120 s cooling" rule can actually be followed: it releases LiveContainer, verifies the
+pid is gone, and only then waits for charging to resume with nothing running.
+
+| | `async-submit = 1` (pinned) | `async-submit = 0` |
+|---|---|---|
+| gameplay windows | 51 | 42 |
+| mean | 21.36 fps | 22.99 fps |
+| median | 19.0 fps | 19.6 fps |
+| p25 / p75 | 16.1 / 28.7 | 16.3 / 29.9 |
+| share below 20 fps | 57 % | 50 % |
+| `ml1119` ExecuteCommandLists | **0.40 ms** of a 52.4 ms frame | **7.49 ms** of a 52.3 ms frame |
+| `ml1119` Present | 0.04 ms | 0.63 ms |
+| `ml1120` list Reset wait | **5.17 ms** (of 9.57 ms worker busy) | 0 (no worker) |
+| D3D12 on the critical path | **5.57 ms = 10.6 %** | 7.49 ms = 14.3 % |
+
+The mechanism is confirmed in both directions: the switch moves ~7 ms/frame of
+`ExecuteCommandLists` replay off the game thread. With `async-submit = 0` that work is
+done inline and the caller-thread line grows from 0.40 ms to 7.49 ms. With
+`async-submit = 1` the caller line collapses but `list_Reset` takes its place — 5.17 ms
+against a 9.57 ms worker. So the honest critical-path cost of the layer is
+**~5.6–7.5 ms, 10–15 % of the frame**, and the setting decides only which of two numbers
+that cost is filed under.
+
+The earlier 11–14 ms Reset wait that motivated the experiment came from a different,
+much slower session (7.8 fps, a 128 ms frame). Quote the wait as a *share of its own
+run's frame*, never as an absolute: it is 5.17 ms here and 11.3 ms there.
+
+### 27.2 But the frame does not get faster
+
+The 7.6 % mean difference is **noise**: a 20,000-sample permutation test on the difference
+of means gives `p ~ 0.39`, and dropping the slowest 10 % of each arm reverses the ordering
+of the medians (19.28/18.6 for `async-submit = 1` against 20.44/18.0 for `0`). This title
+varies by that much between runs, so no fps claim can be made from it.
+
+The reason the two arms tie is the same number that motivated the experiment. `async-submit`
+removes the replay from the game thread, and `list_Reset` then puts the game thread to sleep
+for as long as the worker needs to finish replaying the list the game is about to reuse — the
+game closes, submits, and immediately Resets. **The offload and the wait are the same
+duration by construction**, so the setting redistributes work between two threads without
+shortening the critical path. Async's 1.9 ms advantage (5.57 against 7.49 ms) is real but is
+a third of the run-to-run spread, which is why it does not show up in fps.
+
+Decision: **`async-submit = 1` stays** (it is neither a regression nor a win, so the pinned
+baseline is unchanged), and the Reset wait is no longer a lead. Do not re-litigate this
+without a new mechanism.
+
+### 27.3 The number this experiment did establish
+
+The **entire D3D12 layer is 10–15 % of the frame** — 5.6 to 7.5 ms of 52 ms — no matter
+which way `async-submit` is set. So the remaining 85 % is not in the layer and not in async
+submission, and it is not the GPU either: `gpu_busy` runs at 14–21 % of wall while 57 % of
+gameplay windows sit below 20 fps. The frame is spent in the title's own execution.
+
+In the same run, 40–70 % of `ml1123` *running* samples land on **syscall stubs** —
+`libsystem_kernel` addresses that `dladdr` resolves to whatever exported symbol precedes
+them (`macx_triggers+0x4`, `removexattr+0xc`, `libsystem_platform<redacted>`), so those
+percentages are kernel entries, not game code.
+
+Two cautions, both of which bit this investigation:
+
+1. `macx_triggers` and `removexattr` are **not** calls the title makes. `dladdr` has no
+   symbol for an `svc` stub, so it names the nearest preceding export. Treat any
+   `+0x4`-style resolution in `libsystem_kernel` as "in a syscall", and do not chase the C
+   library function that happens to be printed. The trap identity is in **`x16`**, and on
+   the one sample that could be named it read `x16=-59` with `lr=cthread_yield` — mach trap
+   59, `swtch_pri`, i.e. `sched_yield()`.
+2. `RUNNING` here is `TH_STATE_RUNNING`, which is **on a core *or* queued for one**
+   (ml1112b). A thread parked in `swtch_pri` is precisely a thread waiting for a core, so
+   the syscall share must **not** be read as CPU burned — the same misreading once made a
+   God of War profile look like "43 % of the CPU inside Sleep".
+
+`ml2300` therefore censuses `x16` over *every* running native sample instead of the first
+24, and prints the queued-thread caveat beside it. That is the next measurement; it sizes
+kernel entries by trap, and the per-thread CPU deltas in `[xp]` decide how much of it is
+real work.
+
+### 27.4 The cooling rule had no implementation, and the probe now does
+
+The rule this document has relied on — "every A/B needs >=120 s cooling or the result is
+void" — was not implementable with the tools in this tree, and it was not being followed.
+Nothing in `dev-run-fh6.sh` stops the title, and `fh6-thermal.py` decides readiness from
+**charging** having resumed, which its own docstring says plainly. A 5 V brick powers a
+17 fps game and calls that charging, so polling it reported `READY` with Forza Horizon 6
+running in the background. Every "cooled" window before this section was spent with the
+title live at 17 fps.
+
+Measured with the new probe, the real settle time is far longer than 120 s:
+
+    235s charging=0 not-charging-reason=16 charge=33%
+    405s charging=1 not-charging-reason=0  charge=32%
+    READY: title stopped, charging resumed, 32%, 405s cooled
+
+`tools/local/fh6-cool.py` is that probe. Its gate is two conditions in a fixed order, and
+the first is load-bearing: **the title must be gone** (`process-id-for-bundle-id` prints
+nothing when dead — `iosdev see` keeps showing the game's stale overlay text after the
+kill, so OCR cannot be trusted here), and only then does charging resuming mean anything.
+It re-checks the pid every tick, because some LiveContainer builds relaunch and resume
+the last session. Budget ~7 minutes per arm, not 2.
+
+### 27.5 The running-sample census is 80–97 % `swtch_pri`, and that may be our own probe
+
+`ml2300` over every running native sample, four windows in one cold run:
+
+| running native samples | `-59` (`swtch_pri` / `sched_yield`) |
+|---|---|
+| 83 | 69 (83 %) |
+| 160 | 129 (80 %) |
+| 359 | 351 (97 %) |
+| 465 | 437 (93 %) |
+
+`-59` with `lr=cthread_yield` is mach trap 59, `swtch_pri` — `sched_yield()`. At ~437
+sampled yields in a 200-pass burst that is roughly **two threads yielding continuously for
+a full second**.
+
+**But do not treat this as a finding yet.** `ml1123` suspends *every* guest thread 200 times
+per burst, and the burst runs 1 s out of every ~21 s, so ~5 % of wall time has the whole
+process being suspended and resumed. That is exactly how threads get pushed through the
+scheduler and land in `swtch_pri`. Two numbers disagree with the "we spin in yield" reading
+too: the instrumented yield counter is only ~2,000/s (`mad_peek_budget` yields every 64th
+peek, and 2,000 × 64 ≈ 128k peeks/s, which matches the measured 8–17k server polls/s), and
+2,000 trap entries per second cannot occupy two threads continuously.
+
+So the next question is whether the probe is measuring the title or itself:
+`MADEIRA_LEAN_DIAG=1` turns `ios_guest_rip_profile` off entirely (it is **on by default**,
+every burst). If fps rises with it off, the profiler is a real cost and a real win; if the
+yield samples persist, they are the title. Either answer is useful, and either way the
+census numbers above cannot be quoted until that A/B is run.
+
+## 28. The slow frames are scheduling latency, not work (2026-11-30, measured on device)
+
+Every earlier reading of this title's 17–21 fps asked *how much work* a frame does. It does
+not do more work when it is slow. Using `[xp]`'s `ri_runnable_time` (threads runnable but
+not on a core) beside its CPU time, over 1,753 samples of one cold run:
+
+| | running CPU | runnable, queued |
+|---|---|---|
+| menus, 60 fps (n=33 windows) | **2.82 cores** | 4.44 cores |
+| gameplay, <25 fps (n=59) | **2.99 cores** | **8.22 cores** |
+
+CPU use is flat — 2.82 against 2.99 cores — while the queue nearly doubles. Across all
+windows:
+
+    corr(fps, runnable cores) = -0.604
+    corr(fps, CPU cores)      = -0.129
+
+So **queueing predicts the frame rate and CPU use does not.** The title is not
+throughput-bound; its threads are waiting for cores, and that wait lengthens the chain of
+handoffs inside a frame. This is consistent with the rest of the profile in §27.3: the GPU
+runs 14–21 % busy (it is waiting for submissions, not working), the D3D12 layer is 10–15 %
+of the frame, and 80–97 % of running *native* samples sit in `swtch_pri` (§27.5) — which
+is a thread waiting for a core, not a thread computing.
+
+### 28.1 What this does not yet prove, and why the absolute number is withheld
+
+On a 6-core device (2P + 4E), ~2.99 cores running *while 8.22 cores are queued* does not
+add up on its own: three cores look idle with work waiting for them. Two explanations fit,
+and they have different fixes — the queued threads are high-QoS (iOS schedules
+user-interactive work on P cores, so it queues behind 2 P cores while E idles), or
+`ri_runnable_time` is counting something broader than "waiting for a core".
+
+So quote the **correlation and the spread between 60 fps and 17 fps**, which do not depend
+on the absolute calibration, and treat the 8.22-cores figure as an upper bound until it is
+checked against a second signal (per-thread runnable time, or `thread_info` run states
+sampled independently of the profiler).
+
+### 28.2 The cheapest thing to test next
+
+`sched_yield` is the mechanism both §27.5 and this section point at: 2,900 yields/s with
+`slept 0/s` say the adaptive yield **never engages** on this title, because it needs 256
+back-to-back yields inside a 2 ms window and the streaks never build (2,900/s across the
+process is a fraction of a yield per thread per 2 ms). If each yield costs ~2.8 ms off-core
+(8 cores queued ÷ 2,900 yields/s), a spinning thread then pays 2.8 ms to accomplish nothing.
+
+`yield-streak` is a config key (`madeira.cfg`), currently defaulting to 256, and setting it
+low makes the spin sleep 100 us instead of yielding — which removes it from the run queue
+instead of re-queuing it, and 100 us is shorter than the 2.8 ms the yield costs today. That
+is a config-only experiment against the metric that actually predicts fps (`run`), and it is
+the next measurement.
+
+## 29. `tex-drop-mip` was crushing the lighting maps, and the census says how many (2026-11-30, measured on device)
+
+§9.71 named `tex-drop-mip = 2` as the flat-paint culprit and left the change
+unmeasured. This section is that measurement, and it corrects the size of the
+defect from the estimate above.
+
+**The `tex-drop-mip` census now separates the two halves.** `madeira.cfg` sets
+`tex-drop-mip = 2` with `tex-drop-mip-min = 128`, and the filter has no format
+exemption, so it drops two mip levels from *every* sampled 2D texture at or
+above 128 px — colour and lighting alike. The run of 2026-11-30 printed:
+
+```
+tex-drop-mip = 2 (min dim 128 px), linear/normal maps drop 1 (fewer levels)
+tex-drop-mip: 7835 sampled textures dropped top mip(s), ~7832 MB saved;
+              5052 linear (normal/roughness/metal) maps given a smaller drop;
+              4354 copies into a dropped level were DISCARDED
+```
+
+So **5,052 of 7,835 textures — 64 % — were linear maps**: exactly the packed
+metallic/roughness, normal and detail maps whose high-frequency content *is* the
+lighting response. The majority of what was being reduced to a quarter of its
+linear resolution was not colour at all. That is the measured confirmation of
+§9.71's mechanism, and it is the reason the paint read as matte plastic.
+
+### 29.1 A second, previously invisible defect: copies into a dropped level
+
+`CopyTextureRegion` and the buffer→texture upload path both returned early when
+the destination level was one that had been dropped:
+
+```c
+if (lvl < d->mip_drop) return;                          /* buffer -> texture */
+if (dlvl < d->mip_drop || slvl < s->mip_drop) return;   /* texture -> texture */
+```
+
+Neither counted anything, so a swallowed copy was indistinguishable from a copy
+the title never issued. §9.71 could not therefore rule out a streaming defect.
+It can now: **4,354 copies were discarded in one session.** Whether those are
+the harmless tail of a full-chain upload (levels 0 and 1, which are not
+allocated and not needed) or real streamed updates is the next question, but it
+is now a number instead of a blind spot.
+
+### 29.2 `tex-drop-mip-linear`, and why the knob is a count
+
+A boolean could not express the affordable move. Going from two dropped levels
+to one multiplies a texture's retained bytes by about four (base/12 → base/3),
+and every prior run peaked at 5.94–6.06 GB of a 6.144 GB ceiling — roughly
+100 MB of headroom. So the knob is an integer level count for the linear maps:
+
+| value | meaning |
+|---|---|
+| `-1` | follow `tex-drop-mip` (the old behaviour) |
+| `0` | keep linear maps at full resolution |
+| `n` | drop `n` levels from linear maps |
+
+Colour maps keep the global `tex-drop-mip`.
+
+**Measured cost of the first rung (`tex-drop-mip-linear = 1`).** It did not cost
+memory — it *reduced* it. The run reported `phys 89 -> 4556 MB (peak 4573)`,
+against 5,941–6,059 MB in the runs that motivated the ladder, with **no jetsam**
+and no placement refusals. The peak being ~1.5 GB under the wall is what makes
+the full rung affordable, so `tex-drop-mip-linear = 0` is now set. The earlier
+estimate that a restored mip costs +536 MB (§9.16) was measured on a build
+before §9.67's `NOCOPY=1` changed the budget, and it is pessimistic here.
+
+The thermal state reported throughout was `Hot`, and **that does not make the
+frame rates void** — an earlier draft of this entry said it did, and that was
+wrong. `ProcessInfo.thermalState` is an advisory level, not a measurement of
+clock reduction; `.serious` is the steady state on this device once the title is
+running (`LogStore` logs `[thermal]` only on a *change*, and this run logged
+none). The actual throttle signal is `thermal-limited` seconds in the power
+telemetry, and it was **0 s** going into the launch.
+
+There is also positive proof in the run itself: 25 windows sat at a **median of
+exactly 60.0 fps**, which is the display cap. A throttled clock does not hold a
+vsync cap for 25 consecutive windows. So the frame numbers are usable:
+
+    61 windows      mean 37.19  median 35.9  max 60.0
+    >=45 fps (menus)  25 windows, median 60.0
+    <25 fps (gameplay) 20 windows, mean 13.96  median 14.05
+
+What does *not* hold is using `.serious` to discriminate between A/B arms, since
+it is constant here. Use `thermal-limited`, or the 60-fps menu windows.
+
+### 29.4 The open question this raises about cost
+
+The gameplay windows came in at a mean of **13.96 fps**, against the 19.0 median
+recorded for the §27 async-submit baseline. That gap has to be explained before
+the mip change can be called free, and there are two candidates:
+
+* **Restoring the linear maps costs bandwidth.** Returning 5,052 normal /
+  roughness / metallic / AO maps from quarter resolution to full resolution
+  multiplies their fetch footprint at sample time. On a tile-based mobile GPU
+  that is a real, plausible cost, and it would be the direct trade the fix makes
+  — better lighting response paid for in texture fetch;
+* **Scene mix.** The baseline's 51 gameplay windows and this run's 20 are not
+  the same rooms, and the garage is not the open world.
+
+Telling these apart needs a matched run: the same saved position, both arms, with
+`thermal-limited` confirmed 0 and the menu windows holding 60 fps in each. Until
+that exists, the honest statement is that the fix restores the lighting inputs
+and *may* cost frame rate — not that it is free.
+
+### 29.5 What is not yet established
+
+The visual result at `0` is unverified — the claim is that the lighting inputs
+are restored, not that the paint has been seen to look right. The check is a
+garage screenshot against the §9.71 description.
+
+## 30. The adaptive yield was dead code; fixing it did not move the frame rate (2026-11-30, measured on device)
+
+Two results, and they point in opposite directions: a real bug confirmed and
+fixed, and a refutation of the mechanism it was supposed to fix.
+
+### 30.1 `sched_yield`'s sleep guard could never engage
+
+§28.2 proposed lowering `yield-streak` to make spinner threads sleep 100 us
+instead of yielding. That could not have worked, and the reason is in the guard
+itself:
+
+```c
+if (now - ios_last_yield_ns < 2000000ull) ios_yield_streak++;
+else ios_yield_streak = 0;                     /* reset to ZERO, not "stop counting" */
+if (ios_ysleep && ios_yield_streak > ios_ystreak) usleep( ios_ysleep );
+```
+
+The counter **resets to zero** whenever two consecutive yields are more than
+2 ms apart. §28.2 also established that a yield costs about **2.8 ms off-core** on
+this device. So the next yield is by construction more than 2 ms later, the streak
+goes back to 0, and `streak > threshold` is false — including at
+`yield-streak = 0`, which still needs two yields inside 2 ms. The guard's own
+reset window was defeated by the exact cost it exists to avoid, which is why
+`slept` was 0/s in every run ever recorded.
+
+The fix is `yield-window-us` (default 2000, preserving prior behaviour), and the
+measured proof that it is the window and not the threshold:
+
+| | before | after (`yield-window-us = 50000`, `yield-streak = 8`) |
+|---|---|---|
+| `slept/s` | **0** in every run | **634–9,940** |
+| `streak max` | could not exceed ~1 | **108,795** |
+| window resets | ~one per yield | ~2,000 total |
+
+A streak of 108,795 is not a subtle difference in tuning; it is a guard that was
+unreachable becoming reachable. The counters are `ios_xp_yield_streak_max` and
+`ios_xp_yield_window_reset`, printed in the `[sync-census]` yield field.
+
+### 30.2 It changed nothing about placement or frame rate
+
+The 2026-11-30 run with the guard engaged, against the run measured hours
+earlier on the same config otherwise:
+
+| | baseline | guard engaged |
+|---|---|---|
+| mean fps (all windows) | 37.19 | 37.22 |
+| P-core share of CPU | 47.4 % | 47.5 % |
+| P-core clock (median) | 2.08 GHz | 1.61 GHz |
+| runnable cores (median) | — | 3.2, spiking 7.2 |
+
+**This refutes the middle link of the hypothesis in §29.4 and the `[xp]`
+discussion.** Yielding heavily is *not* what pushes this title's work onto the
+efficiency cores: when 60–95 % of yields became sleeps, the P-core share did not
+move at all. Nor did the frame rate. The E-core share must therefore come from
+something else — most plausibly from non-guest threads (Wine, FEX, the Metal
+driver), which the process-wide `[xp]` split cannot separate from the title's own
+threads.
+
+Keep the fix regardless: it stops ~3,000–4,800 yields/s burning cores to
+accomplish nothing, so it is a heat and power saving even though it is not a frame
+rate one. Recorded as a wash on fps, a win on spin.
+
+### 30.3 Where that leaves the frame-rate question
+
+Ruled out with numbers, on this title: thermal throttling (§29), GPU (14–21 %
+busy), the D3D12 layer (10–15 % of frame), JIT compile volume (§21 and §29.5),
+the sync storm (§18), async submission (§27), and now yield behaviour and core
+placement (§30.2). What remains is the intraframe handoff chain itself: ~121
+threads, 1.8–12 runnable at a time, ~2.8 cores actually running, GPU idle
+waiting for submissions. The next measurement has to attribute *wait time* to a
+specific lock or handoff, not another global counter.
