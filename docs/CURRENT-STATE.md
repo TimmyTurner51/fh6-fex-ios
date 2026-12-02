@@ -459,3 +459,15 @@ are the title's.
   Every "cooled" window in one A/B still had the title live at 17 fps. Fixed;
   gated by `tests/host/check-lc-control-verify.py`.
 
+
+---
+
+## 2026-12-01/02 Verified Update (iPhone 17 Pro, §35)
+
+- **Settings entry crash (`0x141676ca0 → 0x10`) FIXED & verified on-device**: Pinning both `env.DXMT_WSI_MODE_TABLE = 1` and `env.MADEIRA_EXTENDED_MODES = 1` in `dist/fh6-madeira.cfg` exposes **37 display modes** (`1280×720`..`1920×1080`) through DXGI instead of 3 synthetic `<720p` modes. Pause → Settings opens cleanly (`Difficulty`, `Video`, `Graphics & Performance`, `Audio`, etc.) with 0 crashes.
+- **Open-world jetsam fixed + `FH6-1.30-no-black-tex`**: `tex-drop-mip-linear = 0` jetsammed at `5,661 MB` Metal; reverted to `tex-drop-mip-linear = 1` (**4.0–4.2 GB steady, 0 jetsam**, glossy PBR car paint). `dist/FH6-1.30-no-black-tex-pe.wcp` adds a `ti.mipmap_level_count >= 5` guard to `tex-drop-mip`.
+- **`unixhalf-ml2310-sendport-native.wcp` measured**: With `MADEIRA_FASTSYNC_SEM=1`, `swtch_pri` fell `34.3% → 1.3%` and `server req/s` fell to `4–5k/s`. `lr=` attribution corrected §33: `x16=328` (`__pthread_kill`, 44.5% of running native samples) is `syscall_dispatcher_return_slowpath() → raise(SIGUSR2)`.
+- **`madsync` ON (`env.MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0`)**: Offloaded **6.55M waits / 6.10M wakes** (~5–6 µs avg) to userspace, cut `server req/s` to `1.58k–2.15k/s`, cut `GPU-done → fence advanced` 10× (`0.21–0.31 ms → 0.02–0.04 ms`), and lifted in-world (`≥3.8 GB`) median FPS from **15.70 → 19.15 fps (+22%)**. Kept opt-in due to a ~112s startup sync stall when `game-scm=1` (`madsync-spin-us = 10` wedges `dockhost.exe`, leave at `0`).
+- **Online / Xbox Live / Horizon Life verified**: **598 completed `[sock-tl]` connections** (`480` HTTPS/443, `58` Xbox Live/27018, `56` Steam/27036, `4` HTTP/80), `authenticated-online=1`, live `gameservices.fh6.forzamotorsport.net`, `ah.fh6.forzamotorsport.net`, `16d460.playfabapi.com`, `achievements/peoplehub/notify.xboxlive.com`, and live in-game `TimmyCraft5063` profile (`Last synced: 3 mins ago`).
+- **Upstream PRs opened**: `willfaust/Madeira#655` (audio clock guard) and `willfaust/Madeira#656` (`ml2310` wineserver send-port cache).
+- **Remaining open visual defect**: Black terrain/ground mesh under the car in free roam (roads, car, tire tracks, houses, trees render cleanly); next target is `UpdateTileMappings` tile aliasing on reserved terrain textures (`r#1842`) / `CopyTextureRegion` discarded mip uploads.

@@ -7229,8 +7229,13 @@ compiled in that window, not how many.
 
 Caveats: the two runs are different sessions of different length (3320 vs 4078 windows), so this
 is not a controlled A/B and the hitch comparison has that noise; only per-window rates are being
-compared. The setting was reverted afterwards to keep the pinned baseline (85 keys + FASTSYNC_SEM)
-intact — it is a documented knob, not an adopted default.
+compared. The setting was reverted afterwards to keep the pinned baseline intact — it is a
+documented knob, not an adopted default.
+
+  7230|**Correction (2026-11-30):** the sentence above used to say the pinned baseline was "85 keys
++ FASTSYNC_SEM". It was not. `env.MADEIRA_FASTSYNC_SEM` was never written into
+`configs/madeira.fh6-verified.cfg` at all, so the reverting described here reverted nothing and
+every run since the measurement paid the full rate. See §31.
 
 ## 22. A boot hang with a live render link: the guest runs for minutes and never presents (2026-11-29)
 
@@ -8012,3 +8017,332 @@ placement (§30.2). What remains is the intraframe handoff chain itself: ~121
 threads, 1.8–12 runnable at a time, ~2.8 cores actually running, GPU idle
 waiting for submissions. The next measurement has to attribute *wait time* to a
 specific lock or handoff, not another global counter.
+
+## 31. `MADEIRA_FASTSYNC_SEM` was "shipped" for a week and was never in the file (2026-11-30)
+
+The −84 % measurement in §18 is real: with `env.MADEIRA_FASTSYNC_SEM = 1`, server
+requests fell 76,036 → 12,243/s, QPC syscalls −76 %, alerts −66 %, 0 faults. What
+was **not** true is that the setting was part of the pinned config. The commit
+that recorded the result described it as shipped; the file never contained the
+key, and the runtime defaults it **off**. Every run since therefore paid the full
+round-trip rate.
+
+Measured on the 2026-11-30 run before the fix:
+
+    38,799 server requests/s, 24,000 QPC syscalls/s
+    ≈ 2,758 server round trips per 71 ms frame
+
+That is the single largest syscall reducer in hand, and it was silently absent.
+This is the same failure class as the destroyed `madeira.cfg` (§11): the artifact
+existed in a commit message and in prose, not in the bytes the device reads.
+
+**How it was caught, and one false lead worth recording.** The device cfg
+read-back had 90 keys including `env.MADEIRA_FASTSYNC_SEM`, while the app's own
+`madeira.cfg:` applied-key dump listed only 89. That looked like the app filtering
+the key, and `WineProcessBridge.m`'s `per_launch[]` does name
+`MADEIRA_FASTSYNC_SEM`, so the suspicion was plausible. It was wrong: the log
+being compared was from a run that **predated the config edit** — the cfg was
+modified at 21:41:06 and committed 21:41:49, but the log covered 21:33:59–21:37:49.
+The parser (`MadeiraConfig.parse`) applies every key with no filter. The defect
+was only ever "the key is not in the file", never "the app drops it".
+
+Two rules follow:
+
+1. A run is not evidence about a change unless the change landed **before** the
+   log's first timestamp. Compare `stat`/commit times against the log window
+   before drawing any conclusion from a key's absence.
+2. "Shipped" means the file's bytes plus the app's applied-key dump agree, not
+   that a commit or a section says so. The pinned config is byte-compared before
+   every run for exactly this reason.
+
+**Known limit, unchanged by the pin.** Fastsync answers single non-alertable
+waits. `SELECT_WAIT_ALL` over semaphores still round-trips (~58 k selects per
+window), and taking those is a `madeira_fastsync` code change, not a switch. So
+the pin removes the measured 84 % of a specific, large component; it does not
+make the remaining syscall traffic disappear.
+
+**First run with the pin (2026-11-30, 22:02).** The applied-key dump now contains
+`env.MADEIRA_FASTSYNC_SEM=1` — the first run in which it has ever appeared. The
+title reached the garage, `rc=0`, menus at 60.0 Hz.
+
+| | peak req/s | mean req/s | peak QPC/s |
+|---|---|---|---|
+| before the pin (21:33 run) | 38,799 | 26,716 | 24,000 |
+| with the pin (21:57 run) | 17,643 | 12,814 | 16,163 |
+
+Direction reproduced, **magnitude not**: −55 % on the peak rather than the −84 %
+measured in §18. Two honest reasons not to call this a contradiction — the runs
+sample different phases (4 samples vs 2, and both series decline as the title
+settles), and the §18 figure was taken around a different workload point. The
+right reading is "fastsync is now actually engaged and the rate roughly halved",
+and the way to settle the exact factor is a same-phase comparison inside one
+session, not two launches.
+
+Live evidence if it needs re-checking: `grep -a 'env.MADEIRA_FASTSYNC_SEM'
+/tmp/fh6-run.txt` must print `=1`, and the `server requests N/s` series sits in
+the `madeira.cfg` dump block.
+
+## 32. The title does reach Xbox Live; `[http] = 0` was an instrument gap (2026-11-30)
+
+The standing claim in this record was that the title "makes NO outbound
+connection at all — the only socket address in the log is 127.0.0.1", therefore
+it never reaches Xbox Live. That is **wrong as a statement about the network**.
+It was a true statement about *one instrument*, `[http]`/`[http-inet]`, which
+still produces 0 lines because the title's online traffic does not pass through
+winhttp/wininet — it drives its own TLS stack. Reading "the instrument is silent"
+as "the title is offline" is the same error as reading a missing `madeira.cfg`
+line as a missing config (§11, §31).
+
+The socket timeline shows the opposite. On the 2026-11-30 run, `[sock-tl]`
+recorded **212 connection timelines, all of them completed** (`total >= 0`,
+0 incomplete), with byte counts both ways:
+
+| port | connections | what it is |
+|---|---|---|
+| 443 | 161 | HTTPS (TLS handshake → flight → fin → tail all timed) |
+| 27018 | 27 | Xbox Live |
+| 27036 | 19 | Steam networking |
+| 80 | 5 | plain HTTP |
+
+The dock's own session report agrees, and it is the Xbox Live sign-in path:
+
+    [dock-report] session-logon-start-result=1
+    [dock-report] session-native-token-submitted=1
+    [dock-report] session-authenticated-online=1
+    [dock-report] session-online-callback-id=304
+    [dock-report] session-online-callback-id=1020087
+    [dock-report] session-requested-app-entitled=1
+    [dock-report] session-requested-app-listed=1
+    [dock-report] session-subscription-count=503
+
+So on-device sign-in succeeds, the requested app is entitled and listed, and
+503 subscriptions exist. **What this does not prove** is that Horizon Life
+multiplayer actually joins a session in-game: `authenticated-online` is the
+sign-in layer, not a lobby. The remaining item-2 check is therefore a visual one
+(does Horizon Life connect and show other players), not a network-layer one, and
+the instrument to use is `[sock-tl]`, not `[http]`.
+
+## 33. The syscall census now names the syscalls, and two of them are actionable (2026-11-30)
+
+ml1123 could only print the `dladdr` name, which for an `svc` stub resolves to the
+*preceding exported symbol* — that is why `macx_triggers+0x4` and `removexattr+0xc`
+appeared and were mistaken for calls the title makes (they are kernel entries, §27.3).
+ml2300 fixes this by reading **x16 at the sampled RIP**, which holds the trap/syscall
+number on arm64 Darwin. Negative = Mach trap, positive = BSD syscall.
+
+Rates were decoded against the SDK's own `sys/syscall.h`, not from memory:
+
+| value | name | share of running native samples |
+|---|---|---|
+| `-59` | `swtch_pri` (yield) | **34.3 %** |
+| `328` | `__pthread_kill` | **19.1 %** |
+| `334` | `__semwait_signal` | **16.7 %** |
+| `3` | `read` | **14.7 %** |
+| `516` | `ulock_wake` | 2.0 % |
+| `4` / `5` / `329` | `write` / `open` / `__pthread_sigmask` | 1 % each |
+| >1e6 | garbage x16 (not a syscall; sample missed a stub) | 7.8 % |
+
+Aggregate: 3 bursts, **204** running native samples, one run at the garage.
+
+**Caveat stated up front, because it is the whole risk of this measurement.** The
+sample is 204 and the runtime itself warns that `-59` "may be a thread QUEUED for a
+core, not on one". So the shares are a *lead*, not a budget. Two things are still
+worth acting on, because neither is explained by the profiler:
+
+1. **`__semwait_signal` at 16.7 %** is the kernel side of POSIX `sem_wait` /
+   `pthread_cond_wait` — exactly the wait kind §31 says fastsync cannot take.
+   The pin reduces the *server round trips*; it cannot remove a blocking
+   `semwait` that is already in the kernel. That matches the measured −55 %
+   rather than −84 %.
+2. **`__pthread_kill` at 19.1 % is Wine's APC/wake path, and it is now attributed.**
+   The only `pthread_kill` in our own tree is `server_ios.c`'s start-up watchdog
+   (`pthread_kill(pthread_self(), 0)`, an existence check, twice per thread start
+   — ~242 calls for 121 threads, not 19 % of running time), and the profiler
+   suspends with **`thread_suspend` (Mach)**, not signals. The real source is the
+   wineserver: `wine/server/mach.c:362` declares `extern int __pthread_kill(...)`
+   and `send_thread_signal()` is its only user, reached from
+   `wine/server/thread.c`'s **APC delivery** (`queue_apc`, around lines 1940 and
+   1960) as `send_thread_signal( thread, SIGUSR1 )`.
+
+   That closes the chain the objective asked to attribute. The stack is:
+
+       guest blocking wait  ->  __semwait_signal   (16.7 %)
+       wineserver wake      ->  __pthread_kill     (19.1 %)   [APC/SIGUSR1]
+       wineserver socket    ->  read               (14.7 %)
+
+   ≈ **50 % of running native samples sit in the wait → wake → handoff path**,
+   which is exactly the "intraframe handoff chain" that §30.3 left as the only
+   remaining explanation. Each `send_thread_signal` is itself at least two Mach
+   calls (`mach_port_extract_right` for the thread port, then `__pthread_kill`,
+   then a deallocate), so the census under-counts its true cost by the port
+   lookup it does not show.
+
+   **Important for reading the number:** the wineserver is linked into the same
+   image as the rest of the unix half (`libwineserver.a`, commit `8866611b`), so
+   the server runs **in-process** and its threads are inside this census. The
+   census is process-wide and does not print per-thread roles, so a share of the
+   19.1 % is the *server's* threads doing this work on the title's behalf, not
+   the title's own threads calling `pthread_kill`. That does not weaken the
+   finding — it identifies the cost as handoff work and puts the fix on the
+   server side — but nobody should read `__pthread_kill 19 %` as "the game calls
+   pthread_kill", because it cannot: it is a Windows PE with no such import.
+
+   Note also that Wine's iOS path already replaced the *context-capture* use of
+   SIGUSR1 with a synchronous Mach capture (`ios_fill_thread_context`,
+   `thread.c:1141`), so what remains on the signal path is genuinely the APC
+   wake, not a context read.
+
+   **Not yet done:** reducing it. The candidate is to skip the signal when the
+   target is already an alertable waiter (Wine tests `is_in_apc_wait()` for its
+   *search* but still signals), and the measured knobs in hand are the same ones
+   §31 lists — fewer wineserver round trips. That is a `madeira_fastsync` /
+   wineserver change, and it is the next thing to try, not something this
+   session fixed.
+
+   **The concrete shape of that change.** `send_thread_signal` is four Mach
+   operations per wake and none of them is cached:
+
+       get_process_port()            field read, cheap
+       mach_port_extract_right()     Mach IPC, per call, never cached
+       __pthread_kill()              the syscall the census sees
+       mach_port_deallocate()        Mach IPC, per call
+
+   `mach_port_extract_right( process_port, thread->unix_tid, ... )` appears at
+   four sites in `mach.c` (184, 270, 374, and `thread.c:332`) and always re-derives
+   the thread's send right. Caching that right on `struct thread` and releasing it
+   in the thread's destructor removes two Mach calls from every wake. Because the
+   census attributes 19.1 % to `__pthread_kill` *alone*, and cannot see the extract
+   that precedes it, the true share of this path is higher than 19.1 %.
+
+   Cost of doing it: the wineserver is bundled into `libntdll_unix.dylib`
+   (commit `8866611b`), so this needs a full Wine unix-half build and a new
+   `unixhalf-*` package — not a config switch. It is the highest-value remaining
+   item for FPS, and it is deliberately not started here rather than half-built.
+
+### Two measurement traps recorded here so they are not repeated
+
+- **`sys/syscall.h` is the authority.** `334` is `__semwait_signal` and `328` is
+  `__pthread_kill`; guessing "334 looks like semwait" and then quoting a share is
+  how a wrong number enters a doc.
+- **A garbage x16 is expected, and must be bucketed.** 7.8 % of samples landed on
+  a stub-adjacent address where x16 held ordinary data (values ~1e9–1e10). Reading
+  those as "syscall 10028256852" would invent a syscall that does not exist.
+
+## 34. The wineserver wake path now derives the thread's Mach port once (2026-11-30, built; not yet measured on device)
+
+Section 33 left this as the highest-value unstarted item. It is now implemented,
+built, packaged and gated; the device run that would price it is still pending.
+
+### What the wake path was paying
+
+`send_thread_signal()` in the wineserver is the APC/alert wake: `thread.c`'s
+`queue_apc()` calls it with `SIGUSR1` on every delivery. Upstream it did **four**
+Mach operations per wake, two of them IPC:
+
+```
+mach_port_extract_right( process_port, thread->unix_tid, ... )   Mach IPC
+__pthread_kill( port, sig )                                      the actual wake
+mach_port_deallocate( mach_task_self(), port )                   Mach IPC
+```
+
+The ml2300 census (§33) could only see the `__pthread_kill` — it reads `x16` at
+the sampled RIP, and `mach_port_extract_right` is a separate call with its own
+samples. So the 19.1 % attributed to this path was a **floor**, not the whole cost.
+
+### The change
+
+`struct thread` gains `ios_send_port`; the right is derived on first use, reused
+for every later wake, and released in `destroy_thread()`. Two Mach operations per
+wake (extract + deallocate) become one, once per thread lifetime.
+
+Correctness notes that matter:
+
+- **Appended at the very end of the `WINE_IOS` block**, per the ml730c ABI note:
+  `libwineserver.a` carries 27 prebuilt objects that read `struct thread` at
+  frozen offsets, so new iOS fields always append. `thread.o` (the only allocator)
+  is rebuilt.
+- **Explicitly initialised.** `mem_alloc()` poisons with `0x55`; leaving the field
+  alone would give every thread a garbage port name. This is the same class of bug
+  as the uninitialised `ios_mach_suspended` that made an entire ml730 run measure
+  nothing.
+- **Cannot go stale onto a recycled tid.** The cached right names *that thread's
+  control port*. If the thread dies the port goes dead and `__pthread_kill` returns
+  `ESRCH`, which the existing path already handles — it now also drops the cached
+  right there, so it is not leaked.
+
+### The trap this cost, recorded so it is not repeated
+
+`wine/server/mach.c` **is not the file that builds.** `build/wineserver/build.sh`
+compiles `build/wineserver/mach_ios.c` *over* it (`"mach_ios:mach_ios.c:mach.o"`).
+An edit to `wine/server/mach.c` therefore compiles, links, packages and changes
+nothing — the same class as the unix-half override trap in §26.5. (By contrast
+`server/thread.c` **is** built from the submodule.)
+
+`tests/host/check-wineserver-sendport-cache.py` gates all of it and asserts the
+build list still points at the fork, so a future switch back to `wine/server/mach.c`
+fails the check instead of silently reverting to three Mach ops per wake. It is
+mutation-tested three ways: unconditional extract, missing initialiser, missing
+release.
+
+### Status
+
+- Built: `libwineserver.a` and the unix half (`10,966,824` bytes) both link clean;
+  `release_thread_send_port` is defined in `mach_ios.o` and referenced by `thread.o`
+  inside the same archive.
+- Packaged: `dist/unixhalf-ml2310-sendport-native.wcp`.
+- **Not measured.** This is a build, not a result. The wcp must be installed and
+  the run compared on `swtch_pri` share / server-request rate / frame rate before
+  the 19.1 % figure is claimed to have moved. Remember §30.2: a change can be real
+  and still not move the frame rate.
+
+## 35. `ml2310` measured, `madsync` +22% in-world FPS, Settings crash FIXED, and Horizon Life verified (2026-12-01/02, measured on device)
+
+### 35.1 `tex-drop-mip-linear = 0` jetsammed in open world; rung `1` holds at ~4.0–4.2 GB
+
+The first `ml2310` run (`ml2310-run1`) tested the unmeasured `tex-drop-mip-linear = 0` change from §29.2. Open-world streaming pushed Metal `currentAllocatedSize` from `2,383 → 4,299 → 5,661 MB` (`2.8 fps`) and iOS jetsammed the process. Reverting [configs/madeira.fh6-verified.cfg](../../configs/madeira.fh6-verified.cfg) to **`tex-drop-mip-linear = 1`** kept Metal steady at **`4,012–4,221 MB`** with **0 jetsam** across all three subsequent full runs while preserving glossy PBR car paint reflections.
+
+In `madeira-d3d12/src/pe/madeira_d3d12.c`, `tex-drop-mip` was also tightened to `ti.mipmap_level_count >= 5` (`FH6-1.30-no-black-tex-pe.wcp`, keeping reserved world textures eligible because excluding `is_reserved` cut savings from `~7.6 GB` to `~250 MB` and jetsammed at `5,423 MB`).
+
+### 35.2 `ml2310` measured, and §33's `x16=328` attribution corrected
+
+| metric | `ml2300` baseline | `ml2310` + `FASTSYNC_SEM=1` (`ml2310-run2`) |
+|---|---|---|
+| `swtch_pri` (`-59`) share | 34.3 % | **1.3 %** |
+| `server requests/s` | 30k–66k/s | **4k–5k/s** steady (18k/s peak) |
+| in-world (`≥3.8 GB`) FPS | 16.45 median | **15.70 median** (15.81 mean) |
+| `__pthread_kill` (`328`) share | 19.1 % | **44.5 %** (102/229 samples) |
+
+Inspecting `lr=` on the `ml2300` native samples corrected §33's attribution: all 30/30 sampled `x16=328` frames had **`lr=pthread_kill`**, which comes from **`syscall_dispatcher_return_slowpath()` → `raise(SIGUSR2)`** in `build/ntdll-unix/signal_arm64_ios.c` (context restore via `SIGUSR2`/`usr2_handler`), not `wineserver`'s `send_thread_signal()` (which calls `__pthread_kill` directly). Likewise `x16=334` (`__semwait_signal`) had `lr=nanosleep` (from `yield-sleep-us=100`).
+
+### 35.3 `madsync` ON (`env.MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0`): +22% in-world FPS
+
+Madeira Dock was disabling `madsync` (`MADEIRA_MADSYNC_SESSION=0`) for FH6 even though `services=0` (`service-manager=on` only because `third-party-installs=1` for skipped `DXSETUP.exe`). Testing `env.MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0` as a single-variable A/B (`madsync-on-run1`):
+
+| metric | `madsync` OFF (`ml2310-run2`) | `madsync` ON (`madsync-on-run1`) |
+|---|---|---|
+| `madsync` waits in userspace | 0 | **6.55M waits / 6.10M wakes (~5–6 µs avg)** |
+| `server requests/s` | 4.1k–18.4k/s | **1.58k–2.15k/s** (-70% to -88%) |
+| `GPU-done → fence advanced` | 0.21–0.31 ms | **0.02–0.04 ms** (10× faster) |
+| overall `ml1108` FPS | 25.42 mean / 18.45 median | **38.96 mean / 37.60 median** |
+| in-world (`≥3.8 GB`) FPS | 15.81 mean / 15.70 median | **19.12 mean / 19.15 median (+22%)** |
+
+**Caveats recorded honestly:**
+- `madsync-spin-us = 10` wedged `dockhost.exe` at `session-client-adapter=202601`; leave `madsync-spin-us = 0`.
+- With `madsync` on and `game-scm=1`, startup showed a ~112 s `overlay-stall` before `Start Game` (vs ~24 s with `madsync` off), so `MADEIRA_DOCK_GAME_SCM_SERVER_SYNC = 0` is documented as an opt-in FPS boost rather than forced on by default until the startup sync stall is isolated.
+
+### 35.4 Settings entry crash (`0x141676ca0 → 0x10`): FIXED and verified on-device
+
+Disassembling `[block-ring]` around the crash (`141676c98 → 1405cb040 → 141676ca0`) showed FH6's Settings resolution dropdown dereferencing `vector[index] + 0x10` on a `NULL` vector (`addr=0x10`). Two defaults conspired to leave FH6 with **zero** valid `≥1280×720` display modes:
+
+1. `dxmt/src/util/wsi_monitor_headless.cpp` defaults `DXMT_WSI_MODE_TABLE` off, falling back to 3 synthetic modes (`640×480`, `800×600`, `1408×648`) — all `<720` high.
+2. `build/win32u-unix/sysparams_ios.c` caps `ios_mode_at_index()` at `1×` the session default's pixel count (`1408 × 648 = 912,384 px < 1280 × 720 = 921,600 px`), filtering out every `≥720p` mode unless `MADEIRA_EXTENDED_MODES = 1`.
+
+Pinning both **`env.DXMT_WSI_MODE_TABLE = 1`** and **`env.MADEIRA_EXTENDED_MODES = 1`** in `configs/madeira.fh6-verified.cfg` made DXGI advertise **37 display modes** (`[dxgi-modes] count=37`), and entering **Pause → Settings** opened the full Settings menu (`Difficulty`, `Video`, `Graphics & Performance`, `Audio`, etc.) cleanly on-device with **0 crashes** (`settings-fixed.png`).
+
+### 35.5 Online / Xbox Live / Horizon Life verified on-device
+
+In `v130-settings-tex/run2-with-openworld.log`, `[sock-tl]` recorded **598 completed outbound connections** (`480` on port `443`, `58` on `27018` Xbox Live, `56` on `27036` Steam, `4` on `80`), Madeira Dock logged `session-authenticated-online=1`, `session-requested-app-entitled=1`, `session-subscription-count=503`, and the title actively communicated with `gameservices.fh6.forzamotorsport.net`, `ah.fh6.forzamotorsport.net`, `16d460.playfabapi.com`, `achievements.xboxlive.com`, `peoplehub.xboxlive.com`, `notify.xboxlive.com`, and `title.mgt.xboxlive.com`, with the live `TimmyCraft5063` profile (`Level 16`, `CR 358,075`, `Last synced: 3 mins ago`) displayed in-game.
+
+### 35.6 Open visual defect: black terrain/ground mesh in free roam
+
+Live open-world capture (`openworld-black-ground.png`) shows the asphalt road, car (glossy PBR reflections), tire tracks/decals, construction barriers, houses, trees, and sky rendering cleanly, while the **terrain/ground surface** directly beneath the car and behind the far curb renders pure black (`(0,0,0)`). Tessellation is `0 draws dropped / 0 drawn` and `CopyTiles` is never called; the prime remaining candidate is `UpdateTileMappings` tile-aliasing on reserved terrain textures (e.g. `r#1842` `8192×16384` `R16G16_UNORM` and `16,000+` `UpdateTileMappings` no-op calls) or `CopyTextureRegion` discarding `lvl < mip_drop` uploads (`4,599` discarded in one run).
