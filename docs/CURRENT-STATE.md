@@ -479,3 +479,13 @@ are the title's.
 - **`KiUserEmulationDispatcher` userspace fastpath (`dist/FH6-1.36-fastpath-ntdll-native.wcp`)**: Added `syscall_frame_fixup_for_fastpath(frame)` in `signal_set_full_context()` (plus `ml2310` wineserver sendport cache). Cut `x16=328` (`__pthread_kill` / `SIGUSR2`) from **44.5% -> 0%** of running native samples (8 calls total across a full session; upstream PRs [willfaust/Madeira#656](https://github.com/willfaust/Madeira/pull/656) and [willfaust/Madeira#658](https://github.com/willfaust/Madeira/pull/658)).
 - **Online / Xbox Live / Horizon Life verified**: 598 completed outbound `[sock-tl]` connections, `authenticated-online=1`, live `TimmyCraft5063` profile (`Level 16`, `CR 358,075`), and live Horizon Life / PlayFab / Xbox Live endpoints.
 - **Audio clock guard**: upstream PR [willfaust/Madeira#655](https://github.com/willfaust/Madeira/pull/655).
+
+## 2026-12-02 Late Update (FH6-1.39)
+
+- **D3D12 async worker & `Reset` stall elimination (`dist/FH6-1.39-detached-reset-pe.wcp`, upstream PR [willfaust/Madeira#659](https://github.com/willfaust/Madeira/pull/659))**:
+  - Moved `ml1070` frame-latency GPU wait (`MTLSharedEvent_waitUntilSignaledValue`) off `mad_sub_worker` onto `swap_Present_inner` (`worker Present` `7.25 ms -> 0.78–0.89 ms/frame`, `-88%`).
+  - Detached recorded command-list arrays (`cmds`, `used`, `cdata`) into a recycled FIFO snapshot pool on async `ExecuteCommandLists` so `ID3D12GraphicsCommandList::Reset` returns immediately (`list Reset waits` **`12.12 ms/frame -> 0.00 ms/frame`**, `-100%`).
+  - Gated `K14 OUT` synchronous layered-draw GPU readback on `!g_quiet_log` and added `ml1128` per-kind worker split to the 5s `[perf]` report.
+  - On-device verification (iPhone 17 Pro, even under thermal throttle `TEMP Hot` / `Pclk 1.31 GHz`): `worker busy` **`21.39 -> 12.70 ms`**, `gpu_busy` **`31–40% -> 60–78%`** (2× GPU utilization), in-garage FPS **`15.2 -> 18.8 fps`** (`p99` **`413 -> 98.8–104.8 ms`**), **35,043 Metal CBs retired, `0 ENDED IN ERROR`**.
+- **Eliminated 650 ms periodic 30s `[rip-profile]` freezes**: Set `env.MADEIRA_LEAN_DIAG = 1` in `dist/fh6-madeira.cfg` (disables thread-suspending RIP bursts while keeping `[xp]` + `[perf]`).
+- **Resolved `-99` (`0xffffff9d`) startup exit**: Caused by an interrupted Steam depot update (`build 26422872 -> 26910878`) that left the tail of `Fanatec.Devices.bin` zero-filled; finishing the Steam update in Madeira resolved it immediately.
