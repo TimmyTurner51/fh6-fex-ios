@@ -1,10 +1,10 @@
-# Proposed Madeira change: D3D12/Wine component precedence (one file, no Wine/FEX/D3D source)
+# Proposed runtime change: D3D12/Wine component precedence (one file, no Wine/FEX/D3D source)
 
-Status: **proposal only** -- not applied. Madeira is stock.
+Status: **proposal only** -- not applied. The runtime is stock.
 
 ## The defect (evidence)
 
-Madeira's WCP importer accepts a D3D12/Wine package correctly
+The runtime's WCP importer accepts a D3D12/Wine package correctly
 (`app/Madeira/WCPComponents.swift:352-368` files any package with `wine`/`proton`/plain
 DLLs as `.wine`), and `madeira_apply_wcp_components()` links every enabled component's
 `layout` entries into the prefix (`app/Madeira/WineProcessBridge.m:910-950`). A package
@@ -37,7 +37,7 @@ the log rather than silent.
 
 ## Why this is the right layer for it
 
-* It is import/rotation policy, which is the part of Madeira you asked to keep.
+* It is import/rotation policy, which is the part of the runtime you asked to keep.
 * It touches no Wine, FEX or D3D source; it only decides which already-built package's
   DLL the prefix links against.
 * Rotation falls out naturally: enabling a different D3D12 package changes the winner.

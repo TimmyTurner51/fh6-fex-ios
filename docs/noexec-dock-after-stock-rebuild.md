@@ -1,6 +1,6 @@
-# Open issue: the stock (reverted) Madeira build cannot launch the dock (2026-11-28 13:5x)
+# Open issue: the stock (reverted) build cannot launch the dock (2026-11-28 13:5x)
 
-Madeira was reverted to stock (0 tracked changes, wine/FEX submodules clean, bundle and
+The runtime was reverted to stock (0 tracked changes, wine/FEX submodules clean, bundle and
 dist restored) and a fresh IPA was built and installed. Since then the game does not
 start: the Dock reports "Madeira Dock exited before a game window appeared".
 

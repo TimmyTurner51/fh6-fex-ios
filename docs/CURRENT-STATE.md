@@ -4,7 +4,7 @@
 **granted**, and the app advertises a **6144 MB** budget. The install below is
 the one measured on device; it supersedes the 2026-11-28 stack.*
 
-**The memory ceiling is real and already lifted.** The installed Madeira carries
+**The memory ceiling is real and already lifted.** The installed runtime carries
 `com.apple.developer.kernel.increased-memory-limit`, and the running process
 proves it:
 
@@ -47,8 +47,8 @@ file is the only list of what to install and which keys are load-bearing.
 ## Install this stack
 
 Measured from the device's own `Components/state.json` on 2026-11-30 (9 enabled).
-All are imported into Madeira's app `Documents/Import` (inside LiveContainer),
-then enabled in Madeira's component list. Types matter — the component type
+All are imported into the app's `Documents/Import` (inside LiveContainer),
+then enabled in the app's component list. Types matter — the component type
 decides the install target.
 
 | # | component | package | type | sha256 (first 16) |
@@ -171,7 +171,7 @@ hunt now lands at `0x14d400000` and the displacement fits.
   PASS / FAIL / UNKNOWN for each open question (pool boot, resolved NOCOPY, the
   GPU-stall buffer, Reset submission age, HTTP status, frame rate) with the lines
   that decided it, and exits non-zero if any question is unanswerable — an absent
-  instrument is never a pass. Copies live in Madeira `tools/local/`, where their
+  instrument is never a pass. Copies live in the runtime's `tools/local/`, where their
   regression checks are (`tests/host/check-run-verdict.py`,
   `check-window-draws.py`, `check-gpu-spike-split.py`, `check-cbmeta-table.py`).
 
@@ -212,7 +212,7 @@ hunt now lands at `0x14d400000` and the displacement fits.
 
 ## Invariants
 
-- Base Madeira is not modified. Every runtime fix ships as a `.wcp`.
+- The base runtime is not modified. Every runtime fix ships as a `.wcp`.
 - `tools/local/fh6-worldload.sh` is not edited. In landscape the FH6 cell and the
   Play button are at physical `(221,500)` and `(280,610)`.
 - Nothing is pushed or released until the run that proves it has been read.
@@ -286,11 +286,11 @@ Consequences, both now implemented rather than planned:
 `dist/`, so a `.wcp` is never committed: it is built locally by `tools/make-*.sh`
 and imported by hand. A path like `dist/Madeira-D3D12-v7-pe.wcp` in these docs
 means "build this", not "it is in the tree". The runtime work itself lives in the
-Madeira/`ios` commits, and `dist/SHA256SUMS` is a local record.
+`ios` commits of the runtime repo, and `dist/SHA256SUMS` is a local record.
 
 ## Measured 2026-11-29 (third session): two instruments fixed, one lever retired
 
-The campaign doc in the Madeira tree carries these as §19–§22 with the full
+The campaign doc in the runtime tree carries these as §19–§22 with the full
 evidence. The three facts that change what to do next:
 
 **1. The `ml1431` L1-miss verdict was unmeasurable, and is now fixed.**
@@ -298,7 +298,7 @@ evidence. The three facts that change what to do next:
 window, so it printed `top bucket holds 3036.9%` (an `N0` of ~31.8M over a
 1,048,576 denominator). The verdict beside it used `N0 > 524288`, which a
 cumulative counter passes minutes into any run, so "the block re-enters through a
-path that skips L1" was asserted, never measured. `Madeira`'s
+path that skips L1" was asserted, never measured. The
 `build/fex-patches/0004-l1-miss-buckets-per-window.patch` reports the delta since
 the previous print. On device the corrected line now reads
 `top miss_rip[0]=0x7070780000 (216011) ... 20.6% of 1048576 window misses (no
@@ -508,14 +508,14 @@ are the title's.
   - Gated `K14 OUT` synchronous layered-draw GPU readback on `!g_quiet_log` and added `ml1128` per-kind worker split to the 5s `[perf]` report.
   - On-device verification (iPhone 17 Pro, even under thermal throttle `TEMP Hot` / `Pclk 1.31 GHz`): `worker busy` **`21.39 -> 12.70 ms`**, `gpu_busy` **`31–40% -> 60–78%`** (2× GPU utilization), in-garage FPS **`15.2 -> 18.8 fps`** (`p99` **`413 -> 98.8–104.8 ms`**), **35,043 Metal CBs retired, `0 ENDED IN ERROR`**.
 - **Eliminated 650 ms periodic 30s `[rip-profile]` freezes**: Set `env.MADEIRA_LEAN_DIAG = 1` in `dist/fh6-madeira.cfg` (disables thread-suspending RIP bursts while keeping `[xp]` + `[perf]`).
-- **Resolved `-99` (`0xffffff9d`) startup exit**: Caused by an interrupted Steam depot update (`build 26422872 -> 26910878`) that left the tail of `Fanatec.Devices.bin` zero-filled; finishing the Steam update in Madeira resolved it immediately.
+- **Resolved `-99` (`0xffffff9d`) startup exit**: Caused by an interrupted Steam depot update (`build 26422872 -> 26910878`) that left the tail of `Fanatec.Devices.bin` zero-filled; finishing the Steam update in the runtime resolved it immediately.
 
 ## 2026-12-04 Update: how a run is started (and the two things that silently blocked it)
 
 Both of these cost real measurement time, because in each case the tooling reported success while
 nothing happened.
 
-### The game page cannot be tapped (`Madeira` `2826f033`, campaign doc §37)
+### The game page cannot be tapped (commit `2826f033`, campaign doc §37)
 
 Launching via OCR taps ("open the tile, tap `Play`") fails on iOS 26/27, and not for the reason it
 looks like. Measured on one launch, same process:
@@ -532,7 +532,7 @@ So the presented game page receives **keys and not touches**. Do not "fix" the O
 to chase this: `see`/`tap`'s existing mapping is correct (the printed centre of the tile opens its
 page), and both landscape rotations tried against it failed.
 
-### The launch that needs no taps (`Madeira` `057ad9d3`, campaign doc §38)
+### The launch that needs no taps (commit `057ad9d3`, campaign doc §38)
 
 The app already ships a persisted launcher: `madeira.nextSteamApp = {app: <Steam App ID>, at: <epoch>}`,
 consumed at start and expiring after 30 minutes. FH6 is Steam app **2483190**.
@@ -545,7 +545,7 @@ app logs nothing at all, not even its own "not in the library" error. Measured o
 - push the plist, `kill cfprefsd`, relaunch:
   `[dock-steam-run] starting app 2483190, which the last run's game asked for` — title live
 
-`tools/local/fh6-auto-launch.sh` (in `Madeira`, `ios` branch) does the whole sequence and **exits 0
+`tools/local/fh6-auto-launch.sh` (in the runtime repo, `ios` branch) does the whole sequence and **exits 0
 only on that log line**, so a tap returning zero can never be reported as a launch. Order matters:
 cfprefsd must be restarted *before* the app starts.
 

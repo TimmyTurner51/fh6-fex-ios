@@ -1,6 +1,6 @@
-# d3d12/ -- generic D3D12 layer, shipped as a .wcp (never by editing Madeira)
+# d3d12/ -- generic D3D12 layer, shipped as a .wcp (never by editing the runtime)
 
-`d3d12-layer-changes.patch` applies to the layer source in a Madeira checkout
+`d3d12-layer-changes.patch` applies to the layer source in the runtime checkout
 (`madeira-d3d12/src/pe/madeira_d3d12.c`). It only adds measurement and one scheduling
 fix, and it carries no title-specific code:
 
@@ -14,7 +14,7 @@ fix, and it carries no title-specific code:
 * **ml1411 / ml1412 / ml1414** commit spreading and the `residency-commit-ms` rate
   limit (default 120; `0` restores one commit per command buffer).
 
-## Build and package (Madeira stays stock)
+## Build and package (the runtime stays stock)
 
 The apply is transient -- it is reverted immediately after the build, so the checkout
 is clean afterwards. This is the same shape as the wine patches under `wine/`.
@@ -45,7 +45,7 @@ zstd -dqc dist/d3d12-<tag>-pe.wcp | tar -xOf - files/lib/wine/arm64ec-windows/d3
 
 ## Installing on device
 
-Import through Madeira's WCP importer (it files `type: Wine` packages against
+Import through the runtime's WCP importer (it files `type: Wine` packages against
 `${sysarm64ec}`). Rotation caveat: the prefix's `system32/d3d12.dll` is re-linked from
 the wine half at every session start, so a D3D12 package can lose to it -- see
 `docs/proposals-d3d12-precedence.md`. Until that precedence change lands, also place the

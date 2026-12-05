@@ -1,8 +1,8 @@
 # Building
 
-The shipped `bin/libarm64ecfex.dll` is Madeira's iOS FEX module, built from
+The shipped `bin/libarm64ecfex.dll` is the iOS FEX module, built from
 [`willfaust/FEX`](https://github.com/willfaust/FEX), branch `ios-port-2607`, at
-the commit pinned by Madeira's `FEX` submodule (`f199ce479`) with
+the commit pinned by the `FEX` submodule (`f199ce479`) with
 `fex/0001` applied, using `build/fex-arm64ec/build.sh`'s flags:
 
 ```
@@ -19,7 +19,7 @@ ENABLE_OFFLINE_RUNTIME=ON
 
 - macOS with Xcode and the iOS SDK
 - Homebrew `cmake`, `ninja`, `ccache`, `zstd`
-- Madeira's llvm-mingw toolchain: `./tools/build/setup-llvm-mingw.sh`
+- llvm-mingw toolchain: `./tools/build/setup-llvm-mingw.sh`
 
 ## Steps
 
@@ -32,10 +32,10 @@ git checkout ios
 cp app/Madeira/arm64ec-windows/xtajit64.dll ../fh6-fex-ios/bin/libarm64ecfex.dll
 ```
 
-The build script applies Madeira's `build/fex-patches` series to the FEX
+The build script applies the `build/fex-patches` series to the FEX
 working tree before configuring. `fex/0001` is the fh6-fex iOS body on top of
 the pin (already applied on the `fh6-ports` branch of the fork); from a plain
-checkout, apply it after Madeira's series:
+checkout, apply it after that series:
 
 ```sh
 bash build/fex-patches/apply.sh
@@ -52,7 +52,7 @@ MADEIRA_FEX_SMCCHECKS=full ./tools/make-wcp.sh   # opt-in FEX_SMCCHECKS=full
 ```
 
 Edit the `environment` object in `tools/make-wcp.sh` to change the variables.
-The package's `profile.json` is inside the `.wcp`; Madeira reads it at import
+The package's `profile.json` is inside the `.wcp`; the runtime reads it at import
 time and exports the environment at the start of every Windows session while
 the component is enabled.
 
@@ -68,6 +68,6 @@ PY
 shasum -a 256 bin/libarm64ecfex.dll
 ```
 
-A Madeira iOS build links `MadeiraMemoryHost`/the JIT entry points; a module
+An iOS build links `MadeiraMemoryHost`/the JIT entry points; a module
 built for Linux or Android will build too but will crash before a game starts.
 Build it only with the script above.
