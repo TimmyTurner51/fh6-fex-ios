@@ -489,3 +489,50 @@ are the title's.
   - On-device verification (iPhone 17 Pro, even under thermal throttle `TEMP Hot` / `Pclk 1.31 GHz`): `worker busy` **`21.39 -> 12.70 ms`**, `gpu_busy` **`31–40% -> 60–78%`** (2× GPU utilization), in-garage FPS **`15.2 -> 18.8 fps`** (`p99` **`413 -> 98.8–104.8 ms`**), **35,043 Metal CBs retired, `0 ENDED IN ERROR`**.
 - **Eliminated 650 ms periodic 30s `[rip-profile]` freezes**: Set `env.MADEIRA_LEAN_DIAG = 1` in `dist/fh6-madeira.cfg` (disables thread-suspending RIP bursts while keeping `[xp]` + `[perf]`).
 - **Resolved `-99` (`0xffffff9d`) startup exit**: Caused by an interrupted Steam depot update (`build 26422872 -> 26910878`) that left the tail of `Fanatec.Devices.bin` zero-filled; finishing the Steam update in Madeira resolved it immediately.
+
+## 2026-12-04 Update: how a run is started (and the two things that silently blocked it)
+
+Both of these cost real measurement time, because in each case the tooling reported success while
+nothing happened.
+
+### The game page cannot be tapped (`Madeira` `2826f033`, campaign doc §37)
+
+Launching via OCR taps ("open the tile, tap `Play`") fails on iOS 26/27, and not for the reason it
+looks like. Measured on one launch, same process:
+
+| target | channel | result |
+|---|---|---|
+| `FORZA` library tile | HID tap | opens the page, logs `[steam-branch] app=2483190` |
+| `Play`, `Done`, an 8-point grid around `Play` | HID tap | nothing, and **no log line at all** |
+| 7 backdrop points across the whole screen | HID tap | nothing |
+| a swipe **inside** the page content | HID tap | **does not scroll** — touch never arrives |
+| `escape` | hardware key | **dismisses the page** |
+
+So the presented game page receives **keys and not touches**. Do not "fix" the OCR coordinate scale
+to chase this: `see`/`tap`'s existing mapping is correct (the printed centre of the tile opens its
+page), and both landscape rotations tried against it failed.
+
+### The launch that needs no taps (`Madeira` `057ad9d3`, campaign doc §38)
+
+The app already ships a persisted launcher: `madeira.nextSteamApp = {app: <Steam App ID>, at: <epoch>}`,
+consumed at start and expiring after 30 minutes. FH6 is Steam app **2483190**.
+
+Writing that key from outside does nothing **until `cfprefsd` is restarted** — cfprefsd keeps the
+container's preferences in memory and flushes its copy back over the plist. The key vanishes and the
+app logs nothing at all, not even its own "not in the library" error. Measured one-variable contrast:
+
+- push the plist, relaunch: key gone, no `[dock-steam-run]` line, nothing started
+- push the plist, `kill cfprefsd`, relaunch:
+  `[dock-steam-run] starting app 2483190, which the last run's game asked for` — title live
+
+`tools/local/fh6-auto-launch.sh` (in `Madeira`, `ios` branch) does the whole sequence and **exits 0
+only on that log line**, so a tap returning zero can never be reported as a launch. Order matters:
+cfprefsd must be restarted *before* the app starts.
+
+### Baseline gate that must be run first
+
+Every run prints the effective config as `madeira.cfg: …`. Count and diff it against
+`configs/madeira.fh6-verified.cfg` before trusting any number: the 2026-12-04 run matched at
+**92 keys, 0 diffs** (`env.MADEIRA_LEAN_DIAG=1`, `env.MADEIRA_FASTSYNC_SEM=1`, `yield-streak=8`,
+`yield-window-us=50000`, `tex-drop-mip-linear=1`). A silent config overwrite already cost a full day
+of stalled runs once.
