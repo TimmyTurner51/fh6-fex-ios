@@ -402,12 +402,32 @@ use is flat while the queue nearly doubles. `corr(fps, runnable cores) = -0.604`
 on a 6-core device 2.99 running with 8.22 queued leaves ~3 cores apparently idle,
 so the absolute number is withheld until a second signal agrees.
 
-**4. Thermals are refuted with three independent signals.** `thermal-limited`
-is 0 s, no `[thermal]` transition is logged (LogStore records only changes, so
-`.serious` is simply the steady state), and 25 menu windows held exactly 60.0 fps
-— a throttled clock cannot hold a vsync cap. The Android reference reaches
-90–100 °C and still gets 30–45 fps. Quote `thermal-limited`, never
-`ProcessInfo.thermalState`.
+**4. Thermals were refuted for ONE run, and the signal used to do it was the wrong
+one.** That run logged `thermal-limited` 0 s, no `[thermal]` transition (LogStore
+records only changes, so `.serious` is simply the steady state), and 25 menu
+windows at exactly 60.0 fps — a throttled clock cannot hold a vsync cap. That
+reasoning holds for that run.
+
+It does not generalise, and the key it rests on was misidentified. The number is
+`TimeChargingThermallyLimited`: seconds iOS has spent **derating CHARGE**, not
+seconds the CPU ran below its clock. Measured 2026-12-05: the same counter
+climbing 1:1 with wall clock while the title was stopped and the phone drew
+~4.7 W of charger power, with `ExternalConnected True`,
+`ExternalChargeCapable True`, `IsCharging 0`, `FullyCharged 0`. So it advances
+while the SoC does nothing, and it can sit flat while the SoC is throttled. It is
+a charge-health counter, not a throttle oracle.
+
+The battery JSON exposes no SoC thermal-pressure key at all. The SoC signal is
+**`Pclk` in the app's `[xp]` line**, read from a run, and it must be checked
+before any in-world fps is quoted (a `Pclk` at the 1.31 GHz floor means the
+number is void). `ProcessInfo.thermalState` remains unusable for A/B arms because
+it is constant here.
+
+One consequence is a measurement rule that cost real time: a phone on its
+charger with charging suspended for heat is a 4.7 W heater. "Idle for 20 minutes"
+cools nothing in that state. **Unplug before a cooldown arm**, and read
+`tools/local/fh6-thermal.py`'s verdict (`DERATED-HOT` means stop, it will not
+cool).
 
 **5. The 122 ms D3D12 worker is not the bottleneck.** Measured ~4 ms/frame (§9.38),
 and 113 of 114 hitch frames are guest CPU (§9.70). Live log agrees:
